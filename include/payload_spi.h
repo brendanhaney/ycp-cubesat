@@ -15,14 +15,11 @@
     AVIONICS_SPI_SCK_SPEED < 0 || AVIONICS_SPI_SCK_SPEED > 3
 #error "SPI GPIO speed encodings must be between 0 and 3"
 #endif
-#if COMMS_IMAGE_REQUEST_TIMEOUT_MS < 1 || COMMS_TELEMETRY_REQUEST_TIMEOUT_MS < 1 || \
-    PAYLOAD_SPI_SLAVE_TIMEOUT_MS < 1 || COMMS_IMAGE_CRC_BLOCK_SIZE < 1 || \
-    COMMS_IMAGE_REQUEST_TIMEOUT_MS > 0x7fffffffU || COMMS_TELEMETRY_REQUEST_TIMEOUT_MS > 0x7fffffffU || \
+#if COMMS_IMAGE_REQUEST_TIMEOUT_MS < 1 || COMMS_SPI_FRAME_TIMEOUT_MS < 1 || \
+    PAYLOAD_SPI_SLAVE_TIMEOUT_MS < 1 || COMMS_SPI_FRAME_TIMEOUT_MS > 0x7ffffff0U || \
+    COMMS_IMAGE_REQUEST_TIMEOUT_MS > 0x7fffffffU || \
     PAYLOAD_SPI_SLAVE_TIMEOUT_MS > 0x7fffffffU
-#error "SPI timeouts and image checksum block size must be nonzero"
-#endif
-#if COMMS_TELEMETRY_REQUEST_TIMEOUT_MS >= TELEMETRY_SAMPLE_INTERVAL_MS
-#error "Telemetry request timeout must be shorter than its sampling/poll interval"
+#error "SPI timeouts must be positive and fit the timer range"
 #endif
 #if PAYLOAD_SPI_CS_SETTLE_CYCLES < 1
 #error "SPI chip select settle cycles must be positive"
@@ -47,6 +44,27 @@
     AVIONICS_SPI_CS_GPIO_PIN > 15 || AVIONICS_SPI_READY_GPIO_PIN > 15 || \
     PAYLOAD_SPI_READY_GPIO_PIN > 15
 #error "SPI GPIO pin must be between 0 and 15"
+#endif
+#if COMMS_PAYLOAD_PENDING_GPIO_PORT < 0 || COMMS_PAYLOAD_PENDING_GPIO_PORT > 10 || \
+    COMMS_AVIONICS_PENDING_GPIO_PORT < 0 || COMMS_AVIONICS_PENDING_GPIO_PORT > 10 || \
+    AVIONICS_SPI_PENDING_GPIO_PORT < 0 || AVIONICS_SPI_PENDING_GPIO_PORT > 10 || \
+    PAYLOAD_SPI_PENDING_GPIO_PORT < 0 || PAYLOAD_SPI_PENDING_GPIO_PORT > 16 || \
+    (PAYLOAD_SPI_PENDING_GPIO_PORT > 7 && PAYLOAD_SPI_PENDING_GPIO_PORT < 13)
+#error "SPI pending GPIO port is outside the supported range"
+#endif
+#if COMMS_PAYLOAD_PENDING_GPIO_PIN < 0 || COMMS_PAYLOAD_PENDING_GPIO_PIN > 15 || \
+    COMMS_AVIONICS_PENDING_GPIO_PIN < 0 || COMMS_AVIONICS_PENDING_GPIO_PIN > 15 || \
+    AVIONICS_SPI_PENDING_GPIO_PIN < 0 || AVIONICS_SPI_PENDING_GPIO_PIN > 15 || \
+    PAYLOAD_SPI_PENDING_GPIO_PIN < 0 || PAYLOAD_SPI_PENDING_GPIO_PIN > 15
+#error "SPI pending GPIO pin must be between 0 and 15"
+#endif
+#if COMMS_PAYLOAD_READY_GPIO_PIN == COMMS_AVIONICS_READY_GPIO_PIN || \
+    COMMS_PAYLOAD_READY_GPIO_PIN == COMMS_PAYLOAD_PENDING_GPIO_PIN || \
+    COMMS_PAYLOAD_READY_GPIO_PIN == COMMS_AVIONICS_PENDING_GPIO_PIN || \
+    COMMS_AVIONICS_READY_GPIO_PIN == COMMS_PAYLOAD_PENDING_GPIO_PIN || \
+    COMMS_AVIONICS_READY_GPIO_PIN == COMMS_AVIONICS_PENDING_GPIO_PIN || \
+    COMMS_PAYLOAD_PENDING_GPIO_PIN == COMMS_AVIONICS_PENDING_GPIO_PIN
+#error "Comms READY and pending inputs must have distinct EXTI line numbers"
 #endif
 
 /* Fixed-size mode-0 transfers on D11..D13 with separate slave selects. */
@@ -87,15 +105,14 @@ int payload_spi_init(void);
 /* Radio only: read the READY wire immediately. Payload advertises availability;
  * avionics asserts READY only after its software chip select is driven low. */
 int payload_spi_target_ready(enum payload_spi_target target);
-/* Avionics selection waits for arming and for MISO release after CS rises.
- * Failed selections are cleaned up before either slave can be selected again. */
-int payload_spi_exchange_target(enum payload_spi_target target,
-                                const uint8_t tx[PAYLOAD_SPI_SIZE],
-                                uint8_t rx[PAYLOAD_SPI_SIZE]);
-/* Radio only: clocks one payload frame; returns 0 or -1 on failure.
- * A null rx leaves the completed frame READY for receive_acquire(). */
-int payload_spi_exchange(const uint8_t tx[PAYLOAD_SPI_SIZE],
-                         uint8_t rx[PAYLOAD_SPI_SIZE]);
+int payload_spi_target_pending(enum payload_spi_target target);
+void payload_spi_set_pending(int pending);
+#define PAYLOAD_SPI_EXCHANGE_TIMEOUT (-2)
+/* Radio only. Start returns 0 if accepted. Poll returns 1 for a completed
+ * receive buffer, -1 for failure, or 0 while there is no result. */
+int payload_spi_exchange_start(enum payload_spi_target target,
+                              const uint8_t tx[PAYLOAD_SPI_SIZE]);
+int payload_spi_exchange_poll(void);
 /* Slaves: returns 1 for a complete frame after CS rises, 0 if idle,
  * or -1 for a short frame/peripheral error. Never waits for the master. */
 int payload_spi_service(uint8_t request[PAYLOAD_SPI_SIZE]);

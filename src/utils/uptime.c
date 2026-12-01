@@ -28,6 +28,10 @@ int uptime_init(uint32_t timer_clock_hz) {
     TIMER_REG(0x10U) = 0;
     TIMER_REG(0x00U) = 1U;
 
+    MMIO32(0xE000E014U) = divider - 1U;
+    MMIO32(0xE000E018U) = 0;
+    MMIO32(0xE000E010U) = 7U;
+
     return 0;
 }
 
@@ -35,5 +39,12 @@ uint32_t uptime_ms(void) {
 
     return TIMER_REG(0x24U);
 
+}
+
+void SysTick_Handler(void) {
+
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile ("sev" ::: "memory");
+#endif
 }
 #endif

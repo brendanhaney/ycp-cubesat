@@ -88,6 +88,12 @@ void DCMIPP_IRQHandler(void) {
     HAL_DCMIPP_IRQHandler(CMW_CAMERA_GetDCMIPPHandle());
 }
 
+void EXTI3_IRQHandler(void) {
+    EXTI->RPR1 = GPIO_PIN_3;
+    __SEV();
+}
+
 void SysTick_Handler(void) {
     HAL_IncTick();
+    __SEV();
 }

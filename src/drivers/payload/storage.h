@@ -1,8 +1,8 @@
 #ifndef PAYLOAD_STORAGE_H
 #define PAYLOAD_STORAGE_H
 
-/* Initialize SDMMC2 in one-bit mode, mount drive 0, and run the original
- * directory, license-file read, and CSAT.TXT write diagnostics. */
+#define PAYLOAD_SD_BATCH_BYTES (32U * 512U)
+
 void payload_storage_init(void);
 
 #endif

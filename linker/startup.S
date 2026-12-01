@@ -77,11 +77,36 @@ vector_table:
     core_vector SysTick_Handler
 #if defined(CUBESAT_STM32N6)
     .rept 195
-#elif defined(CUBESAT_STM32H7)
-    .rept 150
-#endif
     .word Default_Handler
     .endr
+#elif defined(CUBESAT_STM32H7)
+    .rept 6
+    .word Default_Handler
+    .endr
+    core_vector EXTI0_IRQHandler
+    core_vector EXTI1_IRQHandler
+    core_vector EXTI2_IRQHandler
+    core_vector EXTI3_IRQHandler
+    core_vector EXTI4_IRQHandler
+    core_vector DMA1_Stream0_IRQHandler
+    core_vector DMA1_Stream1_IRQHandler
+    .rept 10
+    .word Default_Handler
+    .endr
+    core_vector EXTI9_5_IRQHandler
+    .rept 11
+    .word Default_Handler
+    .endr
+    core_vector SPI1_IRQHandler
+    .word Default_Handler
+    core_vector USART1_IRQHandler
+    .word Default_Handler
+    core_vector USART3_IRQHandler
+    core_vector EXTI15_10_IRQHandler
+    .rept 109
+    .word Default_Handler
+    .endr
+#endif
 .size vector_table, .-vector_table
 
 .section .note.GNU-stack,"",%progbits

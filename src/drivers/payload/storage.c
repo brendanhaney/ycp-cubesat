@@ -24,8 +24,11 @@
 #include "diskio.h"
 #include "storage.h"
 #include "config.h"
+#include "app.h"
 
 static SD_HandleTypeDef hsd2 = {0};
+static volatile int sd_result;
+static int sd_io_fault;
 #if PAYLOAD_STORAGE_STARTUP_TESTS
 static uint8_t debug_sd_sector0[512];
 static DIR debug_fat_dir;
@@ -72,6 +75,7 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd) {
     HAL_PWREx_EnableVddIO5();
 
     __HAL_RCC_SDMMC2_CLK_ENABLE();
+    __HAL_RCC_SDMMC2_CLK_SLEEP_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
 
@@ -86,6 +90,7 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd) {
 
     gpio.Pin = GPIO_PIN_4;
     HAL_GPIO_Init(GPIOE, &gpio);
+    HAL_NVIC_EnableIRQ(SDMMC2_IRQn);
 }
 
 static void SDMMC2_ReadOnlyTest(void) {
@@ -98,7 +103,6 @@ static void SDMMC2_ReadOnlyTest(void) {
     hsd2.Init.ClockPowerSave = SDMMC_CLOCK_POWER_SAVE_DISABLE;
     hsd2.Init.BusWide = SDMMC_BUS_WIDE_1B;
     hsd2.Init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_DISABLE;
-    /* Slow the SD clock for the jumper-wired card's signal integrity. */
     hsd2.Init.ClockDiv = PAYLOAD_SD_CLOCK_DIV;
 
     debug_sd_init_status = HAL_SD_Init(&hsd2);
@@ -120,7 +124,6 @@ static void SDMMC2_ReadOnlyTest(void) {
     }
 #endif
     if (debug_sd_info_status == HAL_OK) {
-        /* One-bit mode is the default validated with the jumper-wired card. */
 #if PAYLOAD_SD_BUS_WIDTH == 4
         debug_sd_4bit_status = HAL_SD_ConfigWideBusOperation(&hsd2, SDMMC_BUS_WIDE_4B);
 #else
@@ -140,17 +143,40 @@ static void SDMMC2_ReadOnlyTest(void) {
     }
 }
 
-/* FatFs read-only SDMMC2 adapter */
-
 static FATFS debug_fatfs;
-static uint32_t fatfs_sector_buffer[128] __attribute__((aligned(32)));
+#define SD_SECTOR_BYTES 512U
+#define SD_BATCH_SECTORS (PAYLOAD_SD_BATCH_BYTES / SD_SECTOR_BYTES)
+static uint8_t fatfs_sector_buffer[PAYLOAD_SD_BATCH_BYTES] __attribute__((aligned(32)));
 
 volatile uint32_t debug_fatfs_mount_status = 0xFFFFFFFFU;
 volatile uint32_t debug_fatfs_reads = 0;
 volatile uint32_t debug_fatfs_read_error = 0;
+volatile uint32_t debug_sd_write_batches;
+
+void SDMMC2_IRQHandler(void) {
+    if (hsd2.Instance->STA & (SDMMC_FLAG_DCRCFAIL | SDMMC_FLAG_DTIMEOUT |
+                             SDMMC_FLAG_RXOVERR | SDMMC_FLAG_TXUNDERR))
+        sd_result = -1;
+    HAL_SD_IRQHandler(&hsd2);
+    __SEV();
+}
+
+void HAL_SD_TxCpltCallback(SD_HandleTypeDef *hsd) {
+    if (hsd == &hsd2 && !sd_result)
+        sd_result = hsd->ErrorCode ? -1 : 1;
+}
+
+void HAL_SD_RxCpltCallback(SD_HandleTypeDef *hsd) {
+    HAL_SD_TxCpltCallback(hsd);
+}
+
+void HAL_SD_ErrorCallback(SD_HandleTypeDef *hsd) {
+    if (hsd == &hsd2)
+        sd_result = -1;
+}
 
 DSTATUS disk_status(BYTE pdrv) {
-    if (pdrv != 0 || debug_sd_init_status != HAL_OK || debug_sd_4bit_status != HAL_OK)
+    if (pdrv != 0 || sd_io_fault || debug_sd_init_status != HAL_OK || debug_sd_4bit_status != HAL_OK)
         return STA_NOINIT;
 
     return 0;
@@ -161,31 +187,36 @@ DSTATUS disk_initialize(BYTE pdrv) {
     return disk_status(pdrv);
 }
 
-DRESULT disk_read(BYTE pdrv, BYTE *buff, DWORD sector, UINT count) {
-    if (pdrv != 0 || buff == NULL || count == 0)
-        return RES_PARERR;
-
-    if (disk_status(pdrv) != 0)
-        return RES_NOTRDY;
-
-    if (sector >= debug_sd_blocks || count > debug_sd_blocks - sector)
-        return RES_PARERR;
-
-    for (UINT i = 0; i < count; i++) {
-        HAL_StatusTypeDef result =
-            HAL_SD_ReadBlocks(&hsd2, (uint8_t *)fatfs_sector_buffer, sector + i, 1, PAYLOAD_SD_IO_TIMEOUT_MS);
-
-        if (result != HAL_OK) {
-            debug_fatfs_read_error = hsd2.ErrorCode;
-            return RES_ERROR;
+static int sd_transfer(DWORD sector, UINT count, int write) {
+    sd_result = 0;
+    __DSB();
+    const HAL_StatusTypeDef status = write ?
+        HAL_SD_WriteBlocks_DMA(&hsd2, fatfs_sector_buffer, sector, count) :
+        HAL_SD_ReadBlocks_DMA(&hsd2, fatfs_sector_buffer, sector, count);
+    if (status == HAL_OK) {
+        const uint32_t start = HAL_GetTick();
+        while (!sd_result && (uint32_t)(HAL_GetTick() - start) < PAYLOAD_SD_IO_TIMEOUT_MS) {
+            payload_service_background();
+            if (!sd_result)
+                __WFE();
         }
-
-        memcpy(buff + i * 512U, fatfs_sector_buffer, 512U);
-
-        debug_fatfs_reads++;
+        __DMB();
+        if (sd_result > 0)
+            return 0;
     }
-
-    return RES_OK;
+    uint32_t error = hsd2.ErrorCode;
+    if (status == HAL_OK && !sd_result)
+        error |= HAL_SD_ERROR_TIMEOUT;
+    if (hsd2.Instance->IDMACTRL || hsd2.State == HAL_SD_STATE_BUSY) {
+        HAL_NVIC_DisableIRQ(SDMMC2_IRQn);
+        const HAL_StatusTypeDef abort_status = HAL_SD_Abort_IT(&hsd2);
+        HAL_NVIC_ClearPendingIRQ(SDMMC2_IRQn);
+        HAL_NVIC_EnableIRQ(SDMMC2_IRQn);
+        if (abort_status != HAL_OK)
+            sd_io_fault = 1;
+    }
+    hsd2.ErrorCode |= error;
+    return -1;
 }
 
 static DRESULT SDMMC2_WaitReady(void) {
@@ -200,12 +231,17 @@ static DRESULT SDMMC2_WaitReady(void) {
         if (debug_fatfs_card_state == HAL_SD_CARD_ERROR ||
             debug_fatfs_card_state == HAL_SD_CARD_DISCONNECTED)
             return RES_ERROR;
+        const uint32_t now = HAL_GetTick();
+        do {
+            payload_service_background();
+            __WFE();
+        } while (HAL_GetTick() == now);
     }
 
     return RES_ERROR;
 }
 
-DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count) {
+static DRESULT check_transfer(BYTE pdrv, const void *buff, DWORD sector, UINT count) {
     if (pdrv != 0 || buff == NULL || count == 0)
         return RES_PARERR;
 
@@ -215,24 +251,46 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count) {
     if (sector >= debug_sd_blocks || count > debug_sd_blocks - sector)
         return RES_PARERR;
 
-    for (UINT i = 0; i < count; i++) {
-        /* Copy into our aligned 512-byte buffer */
-        memcpy(fatfs_sector_buffer, buff + i * 512U, 512U);
+    return RES_OK;
+}
 
-        /* Write one sector to the microSD card */
-        if (HAL_SD_WriteBlocks(&hsd2, (const uint8_t *)fatfs_sector_buffer, sector + i, 1, PAYLOAD_SD_IO_TIMEOUT_MS) !=
-            HAL_OK) {
+DRESULT disk_read(BYTE pdrv, BYTE *buff, DWORD sector, UINT count) {
+    const DRESULT status = check_transfer(pdrv, buff, sector, count);
+    if (status != RES_OK)
+        return status;
+    while (count) {
+        const UINT blocks = count > SD_BATCH_SECTORS ? SD_BATCH_SECTORS : count;
+        if (sd_transfer(sector, blocks, 0)) {
+            debug_fatfs_read_error = hsd2.ErrorCode;
+            return RES_ERROR;
+        }
+        const UINT bytes = blocks * SD_SECTOR_BYTES;
+        memcpy(buff, fatfs_sector_buffer, bytes);
+        debug_fatfs_reads += blocks;
+        buff += bytes;
+        sector += blocks;
+        count -= blocks;
+    }
+    return RES_OK;
+}
+
+DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count) {
+    const DRESULT status = check_transfer(pdrv, buff, sector, count);
+    if (status != RES_OK)
+        return status;
+    while (count) {
+        const UINT blocks = count > SD_BATCH_SECTORS ? SD_BATCH_SECTORS : count;
+        const UINT bytes = blocks * SD_SECTOR_BYTES;
+        memcpy(fatfs_sector_buffer, buff, bytes);
+        if (sd_transfer(sector, blocks, 1) || SDMMC2_WaitReady() != RES_OK) {
             debug_fatfs_write_error = hsd2.ErrorCode;
             return RES_ERROR;
         }
-
-        /* Wait until the card finishes programming */
-        if (SDMMC2_WaitReady() != RES_OK) {
-            debug_fatfs_write_error = hsd2.ErrorCode;
-            return RES_ERROR;
-        }
-
-        debug_fatfs_writes++;
+        debug_fatfs_writes += blocks;
+        debug_sd_write_batches++;
+        buff += bytes;
+        sector += blocks;
+        count -= blocks;
     }
 
     return RES_OK;
