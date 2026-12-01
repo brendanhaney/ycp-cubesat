@@ -12,6 +12,9 @@
 void uart_init(void);
 /* Change the idle H753 console baud; call immediately after uart_init(). */
 int uart_set_baud(unsigned int baud);
+#if defined(CUBESAT_STM32H7)
+void uart_enable_async(void);
+#endif
 void uart_write(const void *data, size_t length);
 
 void uart_write_str(const char *str);

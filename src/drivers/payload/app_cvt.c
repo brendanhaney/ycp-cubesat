@@ -186,6 +186,21 @@ static void CVT_CvtrgbToMcu422(uint8_t *p_dst, uint8_t *p_src, int pitch, int x_
     }
 }
 
+__STATIC_FORCEINLINE uint32_t CVT_PackLuma(uint32_t first, uint32_t second) {
+    return (first & 0xffU) | ((first >> 8) & 0xff00U) |
+           ((second & 0xffU) << 16) | ((second & 0xff0000U) << 8);
+}
+
+__STATIC_FORCEINLINE uint32_t CVT_PackChroma(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+                                            unsigned int shift) {
+    return ((a >> shift) & 0xffU) | (((b >> shift) & 0xffU) << 8) |
+           (((c >> shift) & 0xffU) << 16) | (((d >> shift) & 0xffU) << 24);
+}
+
+__STATIC_FORCEINLINE void CVT_StoreWord(uint8_t *dest, uint32_t word) {
+    memcpy(dest, &word, sizeof(word));
+}
+
 static void CVT_CvtYuv422ToMcu422(uint8_t *p_dst, uint8_t *p_src, int pitch, int x_limit,
                                   int y_limit) {
     uint32_t *p_src_yuyv = (uint32_t *)p_src;
@@ -199,13 +214,23 @@ static void CVT_CvtYuv422ToMcu422(uint8_t *p_dst, uint8_t *p_src, int pitch, int
     p_dst_cb = p_dst + 128;
     p_dst_cr = p_dst + 192;
     for (y = 0; y < y_limit; y++) {
-        for (x = 0; x < x_limit; x += 2) {
-            uint32_t yuyv = p_src_yuyv[x / 2];
-
-            p_dst_l[x / 8][(x % 8) + 0] = (yuyv >> 0) & 0xff;
-            p_dst_l[x / 8][(x % 8) + 1] = (yuyv >> 16) & 0xff;
-            p_dst_cb[x / 2] = (yuyv >> 8) & 0xff;
-            p_dst_cr[x / 2] = (yuyv >> 24) & 0xff;
+        if (x_limit == 16) {
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t *pixels = p_src_yuyv + 4 * half;
+                const uint32_t a = pixels[0], b = pixels[1], c = pixels[2], d = pixels[3];
+                CVT_StoreWord(p_dst_l[half], CVT_PackLuma(a, b));
+                CVT_StoreWord(p_dst_l[half] + 4, CVT_PackLuma(c, d));
+                CVT_StoreWord(p_dst_cb + 4 * half, CVT_PackChroma(a, b, c, d, 8));
+                CVT_StoreWord(p_dst_cr + 4 * half, CVT_PackChroma(a, b, c, d, 24));
+            }
+        } else {
+            for (x = 0; x < x_limit; x += 2) {
+                uint32_t yuyv = p_src_yuyv[x / 2];
+                p_dst_l[x / 8][x % 8] = yuyv;
+                p_dst_l[x / 8][x % 8 + 1] = yuyv >> 16;
+                p_dst_cb[x / 2] = yuyv >> 8;
+                p_dst_cr[x / 2] = yuyv >> 24;
+            }
         }
         p_dst_l[0] += 8;
         p_dst_l[1] += 8;

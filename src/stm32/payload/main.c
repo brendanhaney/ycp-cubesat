@@ -39,6 +39,7 @@ UART_HandleTypeDef huart1;
 volatile uint32_t debug_spi_requests = 0;
 volatile uint32_t debug_spi_errors = 0;
 static int spi_initialized;
+static int spi_reply_deferred;
 static uint8_t spi_response[IMAGE_SPI_FRAME_SIZE];
 static volatile uint32_t debug_sram3_readback = 0;
 static volatile uint32_t debug_sram3_pass = 0;
@@ -66,7 +67,6 @@ static void IAC_Config();
 static void CONSOLE_Config(void);
 static void Setup_Mpu(void);
 static void board_init(void);
-static void service_payload_spi(void);
 
 /**
  * @brief  Main program
@@ -98,8 +98,11 @@ int main(void) {
 #endif
 
     __enable_irq();
+    SCB->SCR = (SCB->SCR & ~SCB_SCR_SLEEPDEEP_Msk) | SCB_SCR_SEVONPEND_Msk;
 
     board_init();
+
+    payload_storage_init();
 
     spi_initialized = payload_spi_init() == 0;
 
@@ -109,6 +112,14 @@ int main(void) {
 
         printf("Payload SPI init failed\n");
 
+    } else {
+
+        EXTI->EXTICR[0] &= ~EXTI_EXTICR1_EXTI3;
+        EXTI->RTSR1 |= GPIO_PIN_3;
+        EXTI->RPR1 = GPIO_PIN_3;
+        EXTI->IMR1 |= GPIO_PIN_3;
+
+        NVIC_EnableIRQ(EXTI3_IRQn);
     }
 
     // Send image to comms over SPI
@@ -123,9 +134,8 @@ int main(void) {
         BSP_LED_On(LED_RED);
 
         while (1) {
-            service_payload_spi();
-            image_server_transfer_active();
-            __WFI();
+            payload_service_io();
+            __WFE();
         }
 
     }
@@ -137,47 +147,34 @@ int main(void) {
 
     while (1) {
 
-        /* Process INFO/READ before deciding whether the next capture can run. */
-        service_payload_spi();
-
-        if (!image_server_capture_ready() || payload_spi_busy()) {
-            /* Leave debugger capture requests pending too: app_capture_step
-             * would consume them even if automatic_capture were false. */
-            payload_camera_poll();
-        } else {
+        payload_service_io();
 #if PAYLOAD_CAPTURE_INTERVAL_MS > 0
-            const uint32_t now = HAL_GetTick();
-            const int interval_elapsed = !capture_attempted ||
-                (uint32_t)(now - last_capture_started) >= PAYLOAD_CAPTURE_INTERVAL_MS;
-#else
-            const int interval_elapsed = 1;
-#endif
-            const int automatic_capture = interval_elapsed &&
-                !debug_capture_request && !debug_capture_ready;
-            const int capture_requested = automatic_capture || debug_capture_request;
-
-            if (capture_requested) {
-                payload_spi_pause();
-#if PAYLOAD_CAPTURE_INTERVAL_MS > 0
-                last_capture_started = now;
-                capture_attempted = 1;
-#endif
-            }
-
-            app_capture_step(automatic_capture);
+        const uint32_t now = HAL_GetTick();
+        const int interval_elapsed = !capture_attempted ||
+            (uint32_t)(now - last_capture_started) >= PAYLOAD_CAPTURE_INTERVAL_MS;
+        if ((!debug_capture_ready || debug_capture_release) &&
+            (interval_elapsed || debug_capture_request)) {
+            last_capture_started = now;
+            capture_attempted = 1;
         }
-
-        // SPI requests wait until the complete save finishes.
-        service_payload_spi();
-
-        __WFI();
+#else
+        const int interval_elapsed = 1;
+#endif
+        app_capture_step(interval_elapsed && (!debug_capture_ready || debug_capture_release));
+        payload_service_io();
+        __WFE();
 
     }
 }
 
-static void service_payload_spi(void) {
+void payload_service_background(void) {
 
     if (!spi_initialized)
+        return;
+
+    payload_spi_set_pending(image_server_offer_pending());
+
+    if (spi_reply_deferred)
         return;
 
     const int result = payload_spi_service(NULL);
@@ -198,11 +195,24 @@ static void service_payload_spi(void) {
 
         debug_spi_requests++;
 
-        if (image_server_handle(request, spi_response))
+        const int reply = image_server_handle(request, spi_response);
+        if (reply > 0)
             payload_spi_set_response(spi_response);
         payload_spi_receive_release();
 
-        /* Preload the next reply before sleeping or starting another capture. */
+        spi_reply_deferred = reply == IMAGE_REPLY_NEEDS_STORAGE;
+        if (!spi_reply_deferred)
+            payload_spi_service(NULL);
+    }
+}
+
+void payload_service_io(void) {
+    payload_service_background();
+    image_server_close_file();
+    if (spi_reply_deferred) {
+        if (image_server_read_reply(spi_response) > 0)
+            payload_spi_set_response(spi_response);
+        spi_reply_deferred = 0;
         payload_spi_service(NULL);
     }
 }
@@ -398,7 +408,6 @@ static void board_init(void) {
 
     /* Set all required IPs as secure privileged */
     Security_Config();
-    payload_storage_init();
 
     /* Experimental AXISRAM3 initialization and CPU access test */
     __HAL_RCC_RAMCFG_CLK_ENABLE();

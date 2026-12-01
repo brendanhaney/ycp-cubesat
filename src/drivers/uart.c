@@ -88,7 +88,48 @@ int uart_set_baud(unsigned int baud) {
 #endif
 }
 
+#if defined(CUBESAT_STM32H7)
+#define UART_TX_INTERRUPT (1U << 7)
+#define UART_TX_CAPACITY 1024U
+static volatile uint8_t tx_queue[UART_TX_CAPACITY];
+static volatile unsigned int tx_head, tx_tail;
+static int async_tx;
+
+void uart_enable_async(void) {
+    async_tx = 1;
+#if defined(CUBESAT_NUCLEO_H753ZI)
+    h7_irq_enable(39U);
+#else
+    h7_irq_enable(37U);
+#endif
+}
+
+#if defined(CUBESAT_NUCLEO_H753ZI)
+void USART3_IRQHandler(void) {
+#else
+void USART1_IRQHandler(void) {
+#endif
+    if (tx_head == tx_tail) {
+        USART_CR1 &= ~UART_TX_INTERRUPT;
+    } else if (USART_ISR & USART_ISR_TXE) {
+        USART_TDR = tx_queue[tx_tail];
+        tx_tail = (tx_tail + 1U) % UART_TX_CAPACITY;
+    }
+}
+#endif
+
 void uart_write_byte(byte_t b) {
+#if defined(CUBESAT_STM32H7)
+    if (async_tx) {
+        const unsigned int next = (tx_head + 1U) % UART_TX_CAPACITY;
+        if (next != tx_tail) {
+            tx_queue[tx_head] = b;
+            tx_head = next;
+            USART_CR1 |= UART_TX_INTERRUPT;
+        }
+        return;
+    }
+#endif
 
     // Wait until transmit register is empty
     while (!(USART_ISR & USART_ISR_TXE)) {};

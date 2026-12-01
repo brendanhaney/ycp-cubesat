@@ -17,35 +17,60 @@ volatile unsigned int debug_telemetry_requests;
 volatile unsigned int debug_telemetry_errors;
 
 static void telemetry_response(uint32_t sequence) {
+
     image_frame_init(spi_response, TELEMETRY_OP_READ | IMAGE_RESPONSE_FLAG,
                      IMAGE_STATUS_OK, sequence, telemetry[TELEMETRY_COUNTER],
                      0, TELEMETRY_DATA_SIZE, 0);
+
     image_put_u16(spi_response + 6, TELEMETRY_DATA_SIZE);
+
     for (unsigned int i = 0; i < TELEMETRY_WORDS; ++i)
         image_put_u32(spi_response + IMAGE_SPI_DATA_OFFSET + i * 4U, telemetry[i]);
+
     image_frame_seal(spi_response);
+
     payload_spi_set_response(spi_response);
 }
 
 static void service_spi(void) {
+
     const uint8_t *request;
+
     if (payload_spi_service(NULL) < 0)
         debug_telemetry_errors++;
+
     if (payload_spi_receive_acquire(&request)) {
+
         if (!image_frame_valid(request)) {
             debug_telemetry_errors++;
+
         } else if (request[4] == TELEMETRY_OP_READ) {
+
             telemetry_response(image_get_u32(request + 8));
+
             debug_telemetry_requests++;
+
+        } else if (request[4] == TELEMETRY_OP_ACK) {
+
+            if (image_get_u32(request + 12) == telemetry[TELEMETRY_COUNTER])
+
+                payload_spi_set_pending(0);
+
         } else if (request[4] != IMAGE_OP_NOP) {
+
             image_frame_init(spi_response, request[4] | IMAGE_RESPONSE_FLAG,
                              IMAGE_STATUS_BAD_REQUEST,
                              image_get_u32(request + 8), 0, 0, 0, 0);
+
             image_frame_seal(spi_response);
+
             payload_spi_set_response(spi_response);
+
         }
+
         payload_spi_receive_release();
     }
+
     if (payload_spi_service(NULL) < 0)
         debug_telemetry_errors++;
 }
@@ -86,8 +111,7 @@ static void print_error(const char *sensor, const char *operation, int status, u
     uart_printf("\n");
 }
 
-static int poll_thermometer(uint8_t address, const char *name,
-                            const char *temperature_label,
+static int poll_thermometer(uint8_t address, const char *name, const char *temperature_label,
                             const char *waiting_label, int *ready) {
     if (!*ready) {
 
@@ -317,14 +341,21 @@ int main(void) {
         if (debug_telemetry_samples) {
             service_spi();
             if ((uint32_t)(uptime_ms() - sampled_at) < TELEMETRY_SAMPLE_INTERVAL_MS ||
-                payload_spi_busy())
+                payload_spi_busy()) {
+                __asm volatile ("wfe" ::: "memory");
                 continue;
+            }
         }
         /* Sensor conversion, initialization and UART output can block. Do
          * them with READY low, retaining the last complete telemetry sample. */
         sampled_at = uptime_ms();
+
+        payload_spi_set_pending(0);
+
         payload_spi_pause();
+
         memset(telemetry, 0, sizeof(telemetry));
+
         telemetry[TELEMETRY_TEMP1_STATUS] = (uint32_t)I2C_ERR_NOT_INITIALIZED;
         telemetry[TELEMETRY_TEMP2_STATUS] = (uint32_t)I2C_ERR_NOT_INITIALIZED;
         telemetry[TELEMETRY_BARO_STATUS] = (uint32_t)I2C_ERR_NOT_INITIALIZED;
@@ -400,9 +431,14 @@ int main(void) {
         }
 
 #if defined(CUBESAT_AVIONICS_SPI_SLAVE)
+
         telemetry[TELEMETRY_COUNTER] = ++debug_telemetry_samples;
         telemetry[TELEMETRY_TIME_MS] = uptime_ms();
+
         telemetry_response(0);
+
+        payload_spi_set_pending(1);
+
         service_spi();
 #else
         delay_ms(AVIONICS_STANDALONE_POLL_INTERVAL_MS);

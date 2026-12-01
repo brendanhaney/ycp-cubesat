@@ -4,6 +4,7 @@
 #include <config.h>
 
 #define TELEMETRY_OP_READ 0x10U
+#define TELEMETRY_OP_ACK 0x11U
 #define TELEMETRY_WORDS 16U
 #define TELEMETRY_DATA_SIZE (TELEMETRY_WORDS * 4U)
 

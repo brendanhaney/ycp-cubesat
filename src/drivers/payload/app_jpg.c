@@ -22,6 +22,7 @@
 #include <stdio.h>
 
 #include "app_config.h"
+#include "app.h"
 #include "stm32n6xx_hal.h"
 #include "stm32n6xx_hal_def.h"
 #include "app_cvt.h"
@@ -35,6 +36,7 @@ typedef struct {
 
 static jpg_ctx_t jpg_ctx;
 static uint8_t mcu_buffer[MAX_IMG_FRAME_SIZE] ALIGN_32 __attribute__((section(".sram34_bss")));
+volatile uint32_t debug_jpeg_convert_ms;
 
 /* Public API */
 int JPG_Init(JPG_conf_t *conf) {
@@ -75,16 +77,23 @@ int JPG_Encode(uint8_t *p_dst, uint8_t *p_src, int dst_size, int src_size) {
     jpg_ctx_t *ctx = &jpg_ctx;
     int ret;
 
-    switch (ctx->conf.fmt_src) {
-        case JPG_SRC_YUV422:
-            CVT_FormatYuv422ToYuv422Jpeg(mcu_buffer, p_src, ctx->conf.width, ctx->conf.height);
-            break;
-        case JPG_SRC_RGB888:
-            CVT_FormatRgb888ToYuv422Jpeg(mcu_buffer, p_src, ctx->conf.width, ctx->conf.height);
-            break;
-        default:
-            assert(0);
+    const uint32_t convert_at = HAL_GetTick();
+    const int width = ctx->conf.width;
+    for (int y = 0; y < ctx->conf.height; y += 8) {
+        uint8_t *row = mcu_buffer + 2 * y * width;
+        switch (ctx->conf.fmt_src) {
+            case JPG_SRC_YUV422:
+                CVT_FormatYuv422ToYuv422Jpeg(row, p_src + 2 * y * width, width, 8);
+                break;
+            case JPG_SRC_RGB888:
+                CVT_FormatRgb888ToYuv422Jpeg(row, p_src + 3 * y * width, width, 8);
+                break;
+            default:
+                return -1;
+        }
+        payload_service_background();
     }
+    debug_jpeg_convert_ms = HAL_GetTick() - convert_at;
 
     ctx->jpg_encode_len = 0;
     ret = HAL_JPEG_Encode(&ctx->hjpeg, mcu_buffer, sizeof(mcu_buffer), p_dst, dst_size, PAYLOAD_JPEG_TIMEOUT_MS);

@@ -41,15 +41,12 @@ typedef struct {
     uint32_t height;
 } payload_image_t;
 
-/* The saved JPEG remains in RAM after releasing the raw camera frame.
- * Its data is valid until the next JPEG encode, which invalidates this
- * metadata first. The main loop defers that encode during an SPI transfer. */
 typedef struct {
     char filename[20];
     uint32_t image_id;
     uint32_t length;
     uint32_t crc32;
-    const uint8_t *data;
+    const uint8_t *data; /* NULL when served from SD. */
 } payload_saved_image_t;
 
 payload_status_t payload_camera_init(void);
@@ -57,6 +54,9 @@ payload_status_t payload_camera_poll(void);
 payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms);
 payload_status_t payload_save_jpeg(const payload_image_t *image);
 int payload_get_latest_saved_image(payload_saved_image_t *image);
+void payload_pin_saved_image(const uint8_t *data);
+void payload_service_background(void);
+void payload_service_io(void);
 void payload_release_image(void);
 void app_capture_step(int automatic_capture);
 

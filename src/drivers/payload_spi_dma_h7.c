@@ -18,6 +18,7 @@
 #define MUX_STATUS       MMIO32(0x40020880U)
 #define MUX_CLEAR        MMIO32(0x40020884U)
 #define DMA_ENABLE       (1U << 0)
+#define DMA_INTERRUPTS   ((1U << 1) | (1U << 2) | (1U << 4))
 #define DMA_INCREMENT    (1U << 10)
 #define DMA_MEMORY_TO_SPI (1U << 6)
 #define RX_FLAGS         0x003DU
@@ -33,11 +34,29 @@
 #define CACHE_CLEAN      0xE000EF68U
 #define CACHE_CLEAN_INVALIDATE 0xE000EF70U
 
-enum dma_state { DMA_IDLE, DMA_ACTIVE, DMA_DONE, DMA_FAILED };
+enum dma_state { DMA_IDLE, DMA_ACTIVE, DMA_DONE, DMA_FAILED, DMA_STOPPING };
 static enum dma_state state;
 static int initialized;
 static uintptr_t receive_address;
 static uint32_t receive_length;
+
+void DMA1_Stream0_IRQHandler(void) {
+
+    h7_irq_disable(11U);
+
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile ("sev" ::: "memory");
+#endif
+}
+
+void DMA1_Stream1_IRQHandler(void) {
+
+    h7_irq_disable(12U);
+
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile ("sev" ::: "memory");
+#endif
+}
 
 static void memory_barrier(void) {
 #if defined(__arm__) || defined(__thumb__)
@@ -69,6 +88,10 @@ static int disable_streams(void) {
         }
     } while (--remaining);
     return -1;
+}
+
+static int streams_disabled(void) {
+    return !((RX_REG(0x00U) | TX_REG(0x00U)) & DMA_ENABLE);
 }
 
 static int valid_buffer(uintptr_t address, uint32_t length) {
@@ -108,8 +131,7 @@ int payload_spi_dma_start(const uint8_t *tx, uint8_t *rx, uint32_t length) {
         !valid_buffer(transmit, length) || !valid_buffer(receive, length) ||
         (transmit < receive + length && receive < transmit + length))
         return -1;
-    if (disable_streams()) {
-        state = DMA_FAILED;
+    if (!streams_disabled()) {
         return -1;
     }
 
@@ -125,6 +147,14 @@ int payload_spi_dma_start(const uint8_t *tx, uint8_t *rx, uint32_t length) {
     TX_REG(0x0CU) = (uint32_t)transmit;
     RX_REG(0x14U) = 1U << 2; // FIFO, quarter threshold, single byte transfers.
     TX_REG(0x14U) = 1U << 2;
+    RX_REG(0x00U) |= DMA_INTERRUPTS;
+    TX_REG(0x00U) |= DMA_INTERRUPTS;
+    RX_REG(0x14U) |= 1U << 7;
+    TX_REG(0x14U) |= 1U << 7;
+    h7_irq_clear(11U);
+    h7_irq_clear(12U);
+    h7_irq_enable(11U);
+    h7_irq_enable(12U);
     receive_address = receive;
     receive_length = length;
     maintain_cache(CACHE_CLEAN, transmit, length);
@@ -139,10 +169,10 @@ int payload_spi_dma_start(const uint8_t *tx, uint8_t *rx, uint32_t length) {
 }
 
 int payload_spi_dma_status(void) {
-    if (!initialized || state == DMA_IDLE || state == DMA_FAILED)
-        return -1;
     if (state == DMA_DONE)
         return 1;
+    if (state != DMA_ACTIVE)
+        return -1;
     const uint32_t status = DMA_STATUS;
     if ((status & DMA_ERRORS) || (MUX_STATUS & 3U)) {
         state = DMA_FAILED;
@@ -161,15 +191,7 @@ int payload_spi_dma_status(void) {
     return 1;
 }
 
-void payload_spi_dma_stop(void) {
-    if (!initialized)
-        return;
-    /* Caller stops SPI DMA requests before cancellation. Do not recycle RAM
-     * or reconfigure a stream until hardware acknowledges clearing EN. */
-    if (disable_streams()) {
-        state = DMA_FAILED;
-        return;
-    }
+static void finish_stop(void) {
     if (receive_length)
         maintain_cache(CACHE_INVALIDATE, receive_address, receive_length);
     DMA_CLEAR = RX_FLAGS | TX_FLAGS;
@@ -178,5 +200,31 @@ void payload_spi_dma_stop(void) {
     receive_length = 0;
     state = DMA_IDLE;
 }
+
+void payload_spi_dma_stop(void) {
+    if (!initialized)
+        return;
+    h7_irq_disable(11U);
+    h7_irq_disable(12U);
+#if defined(CUBESAT_AVIONICS_SPI_SLAVE)
+    if (disable_streams()) {
+        state = DMA_FAILED;
+        return;
+    }
+    finish_stop();
+#else
+    RX_REG(0x00U) &= ~DMA_ENABLE;
+    TX_REG(0x00U) &= ~DMA_ENABLE;
+    state = DMA_STOPPING;
+#endif
+}
+
+#if !defined(CUBESAT_AVIONICS_SPI_SLAVE)
+int payload_spi_dma_idle(void) {
+    if (state == DMA_STOPPING && streams_disabled())
+        finish_stop();
+    return state == DMA_IDLE;
+}
+#endif
 
 #endif

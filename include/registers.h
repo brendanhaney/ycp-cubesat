@@ -16,6 +16,19 @@
 #define MMIO8(address) (*(volatile uint8_t *)(uintptr_t)(address))
 
 #if defined(CUBESAT_STM32H7)
+
+static inline void h7_irq_enable(unsigned int irq) {
+    MMIO32(0xE000E100U + 4U * (irq / 32U)) = 1U << (irq % 32U);
+}
+
+static inline void h7_irq_disable(unsigned int irq) {
+    MMIO32(0xE000E180U + 4U * (irq / 32U)) = 1U << (irq % 32U);
+}
+
+static inline void h7_irq_clear(unsigned int irq) {
+    MMIO32(0xE000E280U + 4U * (irq / 32U)) = 1U << (irq % 32U);
+}
+
 /* STM32H753, RM0433. */
 #define STM32H7_USART1_BASE 0x40011000U
 #define STM32H7_USART3_BASE 0x40004800U

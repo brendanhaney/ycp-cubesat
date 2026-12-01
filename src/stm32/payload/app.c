@@ -31,12 +31,18 @@
 #include "utils.h"
 #include "ff.h"
 #include "image_protocol.h"
+#include "storage.h"
 
 #define CAPT_BUFFER_NB 2
 
 static uint8_t capture_buffer[CAPT_BUFFER_NB][MAX_IMG_FRAME_SIZE] ALIGN_32 IN_CAPTURE_RAM;
 static uint8_t debug_jpeg_buffer[MAX_IMG_FRAME_SIZE] ALIGN_32
     __attribute__((section(".sram56_bss")));
+
+#define SAVED_JPEG_CACHE_BYTES (144U * 1024U)
+static uint8_t saved_jpeg_a[SAVED_JPEG_CACHE_BYTES] ALIGN_32 __attribute__((section(".sram34_bss")));
+static uint8_t saved_jpeg_b[SAVED_JPEG_CACHE_BYTES] ALIGN_32 __attribute__((section(".sram56_bss")));
+static const uint8_t *pinned_jpeg;
 
 static volatile uint32_t isp_pending;
 static volatile uint32_t capture_armed;
@@ -46,6 +52,15 @@ static uint32_t active_capture;
 static int camera_initialized;
 static payload_saved_image_t latest_saved_image;
 static uint32_t next_image_num = PAYLOAD_FIRST_IMAGE_NUM;
+static uint8_t occupied_images[(PAYLOAD_MAX_SAVED_IMAGE_NUM - PAYLOAD_FIRST_IMAGE_NUM) / 8U + 1U];
+static int image_names_scanned;
+#if CAPTURE_SETTLE_FRAMES > 0
+static uint32_t last_capture_isp_update;
+#endif
+#if PAYLOAD_CAPTURE_LED_MS > 0
+static uint32_t capture_led_started;
+static int capture_led_on;
+#endif
 
 volatile uint32_t debug_frame_events = 0;
 volatile uint32_t debug_isp_updates = 0;
@@ -69,6 +84,8 @@ volatile uint32_t debug_jpeg_sd_bytes = 0;
 volatile uint32_t debug_jpeg_sd_done = 0;
 volatile uint32_t debug_jpeg_sd_index = 0;
 volatile uint32_t debug_jpeg_sd_saved_count = 0;
+volatile uint32_t debug_jpeg_sd_total_ms;
+volatile uint32_t debug_jpeg_encode_ms;
 volatile uint32_t debug_jpeg_sd_no_slot = 0;
 /* Retained for debugger compatibility; full SD readback is disabled. */
 volatile uint32_t debug_jpeg_sd_verify_status = 0xFFFFFFFFU;
@@ -78,6 +95,46 @@ volatile uint32_t debug_jpeg_sd_verified = 0;
 char debug_jpeg_sd_filename[20];
 
 volatile int32_t debug_capture_status;
+
+static uint32_t saved_image_number(const char *name) {
+    if (strlen(name) != 12U || strcmp(name + 8, ".JPG"))
+        return 0;
+
+    unsigned int digit;
+    if (!strncmp(name, "IMAGE", 5))
+        digit = 5;
+    else if (!strncmp(name, "IMG", 3))
+        digit = 3;
+    else
+        return 0;
+
+    const uint32_t minimum = digit == 5 ? 1U : 1000U;
+    uint32_t number = 0;
+    for (; digit < 8; ++digit) {
+        if (name[digit] < '0' || name[digit] > '9')
+            return 0;
+        number = 10U * number + (uint32_t)(name[digit] - '0');
+    }
+    return number >= minimum ? number : 0;
+}
+
+static void scan_image_names(void) {
+    DIR dir;
+    FILINFO entry;
+    if (f_opendir(&dir, "0:/") != FR_OK)
+        return;
+
+    while (f_readdir(&dir, &entry) == FR_OK && entry.fname[0]) {
+        const uint32_t number = saved_image_number(entry.fname);
+        if (number >= PAYLOAD_FIRST_IMAGE_NUM && number <= PAYLOAD_MAX_SAVED_IMAGE_NUM) {
+            const uint32_t index = number - PAYLOAD_FIRST_IMAGE_NUM;
+            occupied_images[index / 8U] |= 1U << (index % 8U);
+        }
+        payload_service_background();
+    }
+    f_closedir(&dir);
+    image_names_scanned = 1;
+}
 
 static void JPEG_SaveToSD(void) {
     UINT bytes_written = 0;
@@ -102,9 +159,14 @@ static void JPEG_SaveToSD(void) {
         return;
     }
 
-    /* Scan existing names once per boot, then continue from the next number.
-     * CREATE_NEW still protects files added by another writer. Never wrap. */
+    if (!image_names_scanned)
+        scan_image_names();
+
     for (image_num = next_image_num; image_num <= PAYLOAD_MAX_SAVED_IMAGE_NUM; image_num++) {
+        const uint32_t index = image_num - PAYLOAD_FIRST_IMAGE_NUM;
+        if (occupied_images[index / 8U] & (1U << (index % 8U)))
+            continue;
+
         /* Preserve existing names, then keep the wider counter within 8.3. */
         const char *format = image_num <= 999 ? "0:/IMAGE%03lu.JPG" : "0:/IMG%05lu.JPG";
         snprintf(debug_jpeg_sd_filename, sizeof(debug_jpeg_sd_filename), format,
@@ -115,6 +177,7 @@ static void JPEG_SaveToSD(void) {
         /* Existing image: try the next number */
         if (result == FR_EXIST) {
             next_image_num = image_num + 1;
+            payload_service_io();
             continue;
         }
 
@@ -133,24 +196,36 @@ static void JPEG_SaveToSD(void) {
 
     /* Every supported filename is occupied. */
     if (image_num > PAYLOAD_MAX_SAVED_IMAGE_NUM) {
+        next_image_num = image_num;
         debug_jpeg_sd_no_slot = 1;
         debug_jpeg_sd_open = FR_EXIST;
         debug_jpeg_sd_done = 1;
         return;
     }
 
-    /* Write the compressed JPEG */
-    debug_jpeg_sd_write =
-        f_write(&debug_jpeg_file, debug_jpeg_buffer, (UINT)debug_jpeg_len, &bytes_written);
-
-    debug_jpeg_sd_bytes = bytes_written;
+    while (debug_jpeg_sd_bytes < debug_jpeg_len) {
+        const uint32_t remaining = debug_jpeg_len - debug_jpeg_sd_bytes;
+        const UINT count = remaining < PAYLOAD_SD_BATCH_BYTES ? remaining : PAYLOAD_SD_BATCH_BYTES;
+        debug_jpeg_sd_write = f_write(&debug_jpeg_file, debug_jpeg_buffer + debug_jpeg_sd_bytes,
+                                     count, &bytes_written);
+        debug_jpeg_sd_bytes += bytes_written;
+        if (debug_jpeg_sd_write != FR_OK || bytes_written != count)
+            break;
+        payload_service_io();
+        payload_camera_poll();
+    }
 
     /* Commit file and filesystem metadata */
     debug_jpeg_sd_close = f_close(&debug_jpeg_file);
 
     /* Count only fully successful saves */
-    if (debug_jpeg_sd_write == FR_OK && bytes_written == debug_jpeg_len &&
+    if (debug_jpeg_sd_write == FR_OK && debug_jpeg_sd_bytes == debug_jpeg_len &&
         debug_jpeg_sd_close == FR_OK) {
+        uint8_t *cache = NULL;
+        if (debug_jpeg_len <= SAVED_JPEG_CACHE_BYTES) {
+            cache = pinned_jpeg == saved_jpeg_a ? saved_jpeg_b : saved_jpeg_a;
+            memcpy(cache, debug_jpeg_buffer, debug_jpeg_len);
+        }
         debug_jpeg_sd_saved_count++;
         memcpy(latest_saved_image.filename, debug_jpeg_sd_filename,
                sizeof(latest_saved_image.filename));
@@ -161,7 +236,7 @@ static void JPEG_SaveToSD(void) {
 #else
         latest_saved_image.crc32 = 0;
 #endif
-        latest_saved_image.data = debug_jpeg_buffer;
+        latest_saved_image.data = cache;
     }
 
     debug_jpeg_sd_done = 1;
@@ -246,6 +321,17 @@ payload_status_t payload_camera_poll(void) {
     if (camera_error)
         return PAYLOAD_CAMERA_ERROR;
 
+#if PAYLOAD_CAPTURE_LED_MS > 0
+
+    if (capture_led_on && (uint32_t)(HAL_GetTick() - capture_led_started) >= PAYLOAD_CAPTURE_LED_MS) {
+
+        BSP_LED_Off(LED_GREEN);
+
+        capture_led_on = 0;
+    }
+
+#endif
+
     const uint32_t primask = __get_PRIMASK();
 
     __disable_irq();
@@ -307,9 +393,7 @@ payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms) 
 
     const uint32_t start = HAL_GetTick();
 #if CAPTURE_SETTLE_FRAMES > 0
-    const uint32_t updates = debug_isp_updates;
-
-    while ((uint32_t)(debug_isp_updates - updates) < CAPTURE_SETTLE_FRAMES) {
+    while ((uint32_t)(debug_isp_updates - last_capture_isp_update) < CAPTURE_SETTLE_FRAMES) {
 
         const payload_status_t status = payload_camera_poll();
 
@@ -319,7 +403,8 @@ payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms) 
         if ((uint32_t)(HAL_GetTick() - start) >= timeout_ms)
             return PAYLOAD_TIMEOUT;
 
-        __WFI();
+        payload_service_io();
+        __WFE();
     }
 #endif
 
@@ -335,7 +420,8 @@ payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms) 
         if ((uint32_t)(HAL_GetTick() - start) >= timeout_ms)
             break;
 
-        __WFI();
+        payload_service_io();
+        __WFE();
     }
 
     const uint32_t primask = __get_PRIMASK();
@@ -356,6 +442,10 @@ payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms) 
     if (captured < 0)
         return PAYLOAD_TIMEOUT;
 
+#if CAPTURE_SETTLE_FRAMES > 0
+    last_capture_isp_update = debug_isp_updates;
+#endif
+
     __DMB();
 
     debug_capture_addr = (uint32_t)capture_buffer[captured];
@@ -363,11 +453,10 @@ payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms) 
     debug_jpeg_ready = 0;
     debug_jpeg_len = 0;
 
-    /* The shared JPEG buffer is about to be overwritten. A failed encode or
-     * save must not expose new bytes under the previous saved image's ID. */
-    latest_saved_image = (payload_saved_image_t){0};
-
+    const uint32_t encode_at = HAL_GetTick();
     const int length = JPG_Encode(debug_jpeg_buffer, capture_buffer[captured], sizeof(debug_jpeg_buffer), MAX_IMG_FRAME_SIZE);
+    
+    debug_jpeg_encode_ms = HAL_GetTick() - encode_at;
 
     if (length <= 0 || length > (int)sizeof(debug_jpeg_buffer)) {
         payload_release_image();
@@ -395,11 +484,15 @@ payload_status_t payload_save_jpeg(const payload_image_t *image) {
         image->length != debug_jpeg_len || image->length == 0 || held_capture < 0)
         return PAYLOAD_INVALID_ARGUMENT;
 
+    const uint32_t save_at = HAL_GetTick();
+
     JPEG_SaveToSD();
 
     if (debug_jpeg_sd_open != FR_OK || debug_jpeg_sd_write != FR_OK ||
         debug_jpeg_sd_bytes != image->length || debug_jpeg_sd_close != FR_OK)
         return PAYLOAD_STORAGE_ERROR;
+
+    debug_jpeg_sd_total_ms += HAL_GetTick() - save_at;
 
     return PAYLOAD_OK;
 }
@@ -409,6 +502,12 @@ int payload_get_latest_saved_image(payload_saved_image_t *image) {
         return 0;
     *image = latest_saved_image;
     return 1;
+}
+
+void payload_pin_saved_image(const uint8_t *data) {
+
+    pinned_jpeg = data;
+
 }
 
 void app_capture_step(int automatic_capture) {
@@ -427,8 +526,8 @@ void app_capture_step(int automatic_capture) {
 
 #if PAYLOAD_CAPTURE_LED_MS > 0
         BSP_LED_On(LED_GREEN);
-        HAL_Delay(PAYLOAD_CAPTURE_LED_MS);
-        BSP_LED_Off(LED_GREEN);
+        capture_led_started = HAL_GetTick();
+        capture_led_on = 1;
 #endif
 
         if (debug_capture_request) {

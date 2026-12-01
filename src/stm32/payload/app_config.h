@@ -71,7 +71,7 @@
 #if PAYLOAD_SD_CLOCK_DIV < 0 || PAYLOAD_SD_CLOCK_DIV > 1023 || PAYLOAD_SD_IO_TIMEOUT_MS < 1 || \
     PAYLOAD_SD_READY_TIMEOUT_MS < 1 || IMAGE_TRANSFER_TIMEOUT_MS < 1 || \
     PAYLOAD_SD_IO_TIMEOUT_MS > 0x7fffffffU || PAYLOAD_SD_READY_TIMEOUT_MS > 0x7fffffffU || \
-    IMAGE_TRANSFER_TIMEOUT_MS > 0x7fffffffU || IMAGE_OFFER_WINDOW_MS > 0x7fffffffU || \
+    IMAGE_TRANSFER_TIMEOUT_MS > 0x7fffffffU || \
     PAYLOAD_CAPTURE_LED_MS > 0x7fffffffU
 #error "SD divider or payload timeout is outside the supported range"
 #endif
