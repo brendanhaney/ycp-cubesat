@@ -3,6 +3,7 @@ CC = arm-none-eabi-gcc
 endif
 CC ?= arm-none-eabi-gcc
 OBJCOPY ?= arm-none-eabi-objcopy
+PLANTUML ?= plantuml
 
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
@@ -14,6 +15,7 @@ H7_BUILD ?= $(BUILD)/stm32h7
 N6_BUILD ?= $(BUILD)/stm32n6
 RENODE_BUILD ?= $(BUILD)/renode
 NUCLEO_BUILD ?= $(BUILD)/nucleo-h753zi
+UML_BUILD ?= $(BUILD)/uml
 PAYLOAD_BOARD ?= NUCLEO-N657X0-Q
 RESC_DIR = ./venv
 
@@ -53,6 +55,11 @@ $(eval $(call firmware,radio,stm32h7,$(NUCLEO_BUILD),-DCUBESAT_NUCLEO_H753ZI))
 .PHONY: all avionics radio payload renode renode-avionics renode-radio renode-payload clean FORCE
 .PHONY: nucleo-avionics nucleo-radio nucleo-payload
 .PHONY: sim sim-headless sim-avionics sim-radio sim-payload test test-build test-platform
+.PHONY: uml
+
+uml:
+	@mkdir -p "$(UML_BUILD)"
+	$(PLANTUML) -charset UTF-8 -tsvg -nometadata -failfast2 -o "$(abspath $(UML_BUILD))" $(wildcard docs/*.puml)
 
 $(N6_BUILD)/payload.elf: FORCE
 	$(MAKE) -f scripts/payload.mk BUILD="$(N6_BUILD)" PAYLOAD_BOARD="$(PAYLOAD_BOARD)" "$@"

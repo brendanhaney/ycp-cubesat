@@ -1,0 +1,188 @@
+@startcreole
+
+!$accent = "#6a4aa0"
+!$pale = "#f1edfc"
+
+<size:34><font:SansSerif><color:#10253e><b>Comms firmware architecture</b></color></font></size>
+<size:18><font:SansSerif><color:#435873>SPI scheduling, telemetry reception, JPEG assembly, and UART diagnostics</color></font></size>
+**STM32H753** · Build targets radio / nucleo-radio
+
+The radio binary runs one SPI1 master for Avionics telemetry and Payload JPEGs. A service pass completes the active transfer, checks
+image progress, tries eligible telemetry before starting image work, and consumes completed receive buffers. Only one SPI exchange can
+be active.
+
+== <color:#245078><font:SansSerif>Component overview</font></color>
+{{
+!includesub firmware-uml-shared.iuml!GRAPH_STYLE
+skinparam ComponentBackgroundColor $pale
+skinparam ComponentBorderColor #7B91A8
+skinparam PackageBorderColor #9AAFC6
+component "Avionics firmware\nSPI slave" as Avionics
+component "Payload firmware\nSPI slave" as Payload
+
+package "Comms firmware (STM32H753)" {
+    component "Comms main loop\nmain.c" as Main
+    component "SPI transfer service\nmain.c" as Transfer
+    component "SPI transport\npayload_spi.c (master)" as Transport
+    component "Receive buffers\nbuffers.c" as Buffers
+    component "UART diagnostics\nuart.c" as Uart
+}
+
+Transport -down- Avionics : SPI telemetry protocol
+Transport -down- Payload : SPI image protocol
+Main ..> Transfer
+Main ..> Buffers : Process data
+Main .> Uart
+Transfer .> Transport
+Transfer .> Buffers : Store data
+}}
+
+== <color:#245078><font:SansSerif>Modules and runtime objects</font></color>
+{{
+!includesub firmware-uml-shared.iuml!CLASS_STYLE
+class CommsService {
+    -transfer
+    -uint32_t sequence
+    -uint32_t retry_at[2]
+    -int retry_pending[2]
+    -service_comms()
+    -start_frame(target, opcode, image_id, offset)
+    -complete_transfer(now)
+    -transfer_failed(target, now)
+}
+class TelemetryReceiver {
+    -telemetry_phase
+    -uint32_t telemetry_sequence
+    -uint32_t telemetry_ack
+    -uint32_t latest_telemetry[16]
+    -int latest_telemetry_valid
+    -start_telemetry(now)
+    -finish_telemetry(frame, now)
+    -service_telemetry_output(now)
+}
+class ImageReceiver {
+    -image_phase
+    -uint32_t image_sequence
+    -uint32_t image_crc
+    -uint32_t last_image_id
+    -uint32_t image_progress_at
+    -start_image(now)
+    -finish_image(frame)
+    -handle_image()
+}
+class comms_telemetry_buffer {
+    +uint32_t flags
+    +uint32_t length
+    +uint32_t crc32
+    +uint32_t words[16]
+    +comms_telemetry_begin()
+    +comms_telemetry_complete(data, length, crc32)
+}
+class comms_image_buffer {
+    +uint32_t flags
+    +uint32_t image_id
+    +uint32_t length
+    +uint32_t crc32
+    +uint32_t received
+    +comms_image_begin(image_id, length, crc32)
+    +comms_image_append(offset, data, count)
+    +comms_image_complete()
+}
+CommsService ..> SPI1 : starts and polls exchanges
+CommsService ..> TelemetryReceiver : schedules and dispatches
+CommsService ..> ImageReceiver : schedules and dispatches
+TelemetryReceiver ..> comms_telemetry_buffer : stores then consumes words
+ImageReceiver ..> comms_image_buffer : assembles then consumes JPEG
+TelemetryReceiver ..> UART : prints latest valid sample
+ImageReceiver ..> UART : logs image metadata
+}}
+
+The service and both receivers are logical groups inside main.c. The transfer object records the target, request sequence, and active
+flag for the current exchange. The two receive records are global objects defined by buffers.c. Shared lifecycle functions acquire,
+release, or abort either record using its flags. JPEG bytes live in image_head and, when needed, image_tail.
+
+== <color:#245078><font:SansSerif>Collect a JPEG from Payload</font></color>
+{{
+!includesub firmware-uml-shared.iuml!SEQUENCE_STYLE
+participant "Comms image receiver" as C
+participant "Payload image server" as P
+participant "Comms image buffer" as B
+note over C,P: Each exchange clocks out the reply staged for an earlier command
+C->P: INFO with last_image_id
+C->P: NOP
+P-->C: INFO reply with image ID, size, and CRC field
+C->B: comms_image_begin
+C->P: READ at offset 0
+loop Until the last chunk
+C->P: Next READ or final NOP
+P-->C: Previous READ reply with JPEG bytes
+C->B: comms_image_append at expected offset
+end
+C->B: comms_image_complete after size and optional CRC checks
+C->P: RELEASE for the received image ID
+C->P: NOP
+P-->C: RELEASE reply
+}}
+
+start_image() sends a new INFO when Payload is ready, an offer is pending, and the image buffer is free. The receiver validates reply
+opcode, status, sequence, image ID, offset, and lengths, then pipelines the next READ when more data remains. The UART consumer can
+report a completed buffer as soon as it is published, independently of the remaining RELEASE exchanges.
+
+== <color:#245078><font:SansSerif>Collect telemetry from Avionics</font></color>
+{{
+!includesub firmware-uml-shared.iuml!SEQUENCE_STYLE
+participant "Comms telemetry receiver" as C
+participant "Avionics SPI1 slave" as A
+participant "Comms telemetry buffer" as B
+participant "UART diagnostics" as U
+note over C,A: Start when PENDING is high and the SPI and receive buffers are free
+C->A: READ with request sequence
+C->A: NOP to retrieve reply
+A-->C: READ reply with sample counter and 16 words
+C->C: Validate the reply and check counter and timestamp
+alt New sample
+C->B: Store the decoded words and publish the buffer
+else Repeated sample
+C->C: Count the repeated sample
+end
+C->A: ACK with sample counter
+A->A: Clear PENDING if the counter still matches
+note over C,B: Buffer consumption is independent of ACK completion
+C->B: Copy and release a published sample
+C->U: Report the latest sample when the print interval elapses
+}}
+
+== <color:#245078><font:SansSerif>Significant functions and state</font></color>
+<#DBE7F4>|= Function or state |= Behavior |
+| start_frame(), complete_transfer() | Builds and seals a request, records the selected target and wire sequence, then acquires the received\nframe after the driver finishes. Dispatches it to the matching receiver and releases the SPI receive\nbuffer. |
+| start_telemetry(), finish_telemetry() | Uses IDLE → REPLY → ACK for READ, reply retrieval, and acknowledgement. It checks the reply length and\ncounter, suppresses repeated counter/timestamp pairs, and still acknowledges a repeated sample. |
+| retry_at[], image_progress_at | Transfer failure resets the affected receiver and sets a 2 ms retry delay. Payload failure also aborts an\nin-progress image buffer. A separate configurable image-progress timeout defaults to 250 ms. |
+| comms_image_append(), comms_image_data() | Appends at the exact next offset and rejects writes beyond the announced length. The read API exposes a\ncontiguous slice only while a consumer holds the record. The first up to 480 KiB is in AXI SRAM and the\nrest is in D2 SRAM. |
+| service_telemetry_output(), handle_image() | Copies accepted telemetry into latest_telemetry[] and prints it at the reporting interval, which defaults\nto 10 s. For JPEGs, the current output path prints the image ID and byte count, plus CRC details when\nenabled, and releases the buffer. |
+| uart_enable_async(), uart_write_byte() | Use the UART driver's interrupt-drained, 1,024-byte transmit ring. When the ring is full, new bytes are\ndropped. Comms requests the configured 921,600 baud default. The H753 implementation of uart_set_baud()\nsupports the Nucleo build. The default non-Nucleo build reports a baud setup failure and exits main()\nbefore entering the SPI service loop. |
+
+!includesub firmware-uml-shared.iuml!SPI_LIFECYCLE
+
+!includesub firmware-uml-shared.iuml!SPI_SCHEMA
+
+!includesub firmware-uml-shared.iuml!TELEMETRY_SCHEMA
+
+== <color:#245078><font:SansSerif>In-memory records</font></color>
+<#DBE7F4>|= Record |= Significant fields |= Owner and use |
+| payload_spi_rx_buffer_t | data[256], volatile status, volatile completion sequence | One driver-owned receive record per SPI endpoint. The data array is\n32-byte aligned. |
+| comms_image_buffer | Volatile flags, image_id, length, crc32, received | Comms stores metadata and progress here. JPEG bytes occupy separate\narrays image_head and image_tail. The capacity defaults to 768,000\nbytes. |
+| comms_telemetry_buffer | Volatile flags, length, crc32, words[16] | Comms holds decoded telemetry and preserves the received frame CRC,\ncopied from byte 252. |
+
+== <color:#245078><font:SansSerif>UART JPEG envelope</font></color>
+The shared image_uart_header() helper and host FrameParser also define a binary JPEG envelope. The current Comms image consumer logs
+metadata over UART. The envelope is available in the helper and parser for an output path that emits JPEG bytes.
+
+<#DBE7F4>|= Byte offset |= Size |= Field |
+| 0 | 8 | YCPJPG1 followed by a zero byte |
+| 8 | 4 | Little-endian image ID |
+| 12 | 4 | Little-endian JPEG byte count |
+| 16 | 4 | Little-endian CRC32 of the JPEG bytes |
+| 20 | 4 | Little-endian CRC32 of header bytes 0–19 |
+| 24 | Variable | JPEG bytes verified by the host parser |
+
+@endcreole

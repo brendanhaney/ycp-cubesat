@@ -3,6 +3,19 @@
 Fall 2026 - Spring 2027 CubeSat Capstone. This repository includes firmware for
 avionics (STM32H753), radio (STM32H753), and camera payload (STM32N6) computers .
 
+## Firmware UML
+
+With PlantUML installed, run `make uml` to generate the Avionics, Payload, and
+Comms SVGs in `build/uml/`. Edit the `docs/*-architecture.puml` sources and the
+shared SPI and telemetry definitions in `docs/firmware-uml-shared.iuml`, then
+rerun `make uml` to refresh the diagrams.
+
+To use the standalone PlantUML JAR, pass its command to Make.
+
+```sh
+make uml PLANTUML='java -Djava.awt.headless=true -jar /path/to/plantuml.jar'
+```
+
 ## Linux package requirements
 
 | Use | Arch Linux | Debian Linux |
