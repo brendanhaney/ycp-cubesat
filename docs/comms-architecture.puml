@@ -4,7 +4,7 @@
 !$pale = "#f1edfc"
 
 <size:34><font:SansSerif><color:#10253e><b>Comms firmware architecture</b></color></font></size>
-<size:18><font:SansSerif><color:#435873>SPI scheduling, telemetry reception, JPEG assembly, and UART diagnostics</color></font></size>
+<size:18><font:SansSerif><color:#435873>SPI scheduling, telemetry reception, JPEG assembly, and UART output</color></font></size>
 **STM32H753** · Build targets radio / nucleo-radio
 
 The radio binary runs one SPI1 master for Avionics telemetry and Payload JPEGs. A service pass completes the active transfer, checks
@@ -25,7 +25,7 @@ package "Comms firmware (STM32H753)" {
     component "SPI transfer service\nmain.c" as Transfer
     component "SPI transport\npayload_spi.c (master)" as Transport
     component "Receive buffers\nbuffers.c" as Buffers
-    component "UART diagnostics\nuart.c" as Uart
+    component "UART output\nuart.c" as Uart
 }
 
 Transport -down- Avionics : SPI telemetry protocol
@@ -88,6 +88,8 @@ class comms_image_buffer {
     +comms_image_append(offset, data, count)
     +comms_image_complete()
 }
+class "UART output" as UART
+
 CommsService ..> SPI1 : starts and polls exchanges
 CommsService ..> TelemetryReceiver : schedules and dispatches
 CommsService ..> ImageReceiver : schedules and dispatches
@@ -134,7 +136,7 @@ report a completed buffer as soon as it is published, independently of the remai
 participant "Comms telemetry receiver" as C
 participant "Avionics SPI1 slave" as A
 participant "Comms telemetry buffer" as B
-participant "UART diagnostics" as U
+participant "UART output" as U
 note over C,A: Start when PENDING is high and the SPI and receive buffers are free
 C->A: READ with request sequence
 C->A: NOP to retrieve reply

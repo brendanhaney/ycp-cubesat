@@ -178,7 +178,7 @@ note over Main,Server: Inactivity can also expire the snapshot
 
 == <color:#245078><font:SansSerif>Significant functions and state</font></color>
 <#DBE7F4>|= Function or state |= Behavior |
-| Setup_Mpu(), board_init() | Set the cache policy for shared buffers and bring up board clocks, console, interrupts, security, and\nSRAM. Board initialization also checks the I/O configuration fuses, programs missing bits, and halts on a\nfuse read, program, or verification failure. |
+| Setup_Mpu(), board_init() | Set the cache policy for shared buffers and bring up board clocks, interrupts, security, and SRAM.\nBoard initialization also checks the I/O configuration fuses, programs missing bits, and halts on a\nfuse read, program, or verification failure. |
 | CAM_Init(), CAM_CapturePipe_Start() | Configure the IMX335 middleware, crop and DCMIPP capture path, and start continuous YUV422 capture. The\napp defaults to 800 × 480 at 30 fps. |
 | JPG_Encode(), jpg_ctx, mcu_buffer | Converts eight rows at a time to 4:2:2 JPEG input, invokes the HAL encoder, and takes the encoded length\nfrom its callback. On HAL failure it reinitializes the encoder. |
 | JPEG_SaveToSD(), occupied_images, next_image_num | Scans existing filenames on first save, finds a free number, creates a fresh file, and writes in up to 16\nKiB batches. Publishes latest_saved_image after a successful write and close. |
