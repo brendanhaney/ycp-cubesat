@@ -134,6 +134,7 @@ test-config:
 	python3 -B tests/test_config.py
 
 H7_FLASH_TOOL ?= st-flash
+H7_FLASH_FLAGS ?=
 H7_FLASH_ADDR ?= 0x08000000
 STM32_PROGRAMMER_BIN ?= $(HOME)/STMicroelectronics/STM32Cube/STM32CubeProgrammer/bin
 STM32_PROGRAMMER ?= $(or $(shell command -v STM32_Programmer_CLI 2>/dev/null),$(STM32_PROGRAMMER_BIN)/STM32_Programmer_CLI)
@@ -161,10 +162,10 @@ signed-payload: payload $(N6_BUILD)/payload.bin
 		-hv $(N6_HEADER_VERSION) $(N6_SIGN_ALIGN) -o "$(N6_BUILD)/payload-trusted.bin"
 
 flash-avionics: nucleo-avionics
-	$(H7_FLASH_TOOL) --reset write $(NUCLEO_BUILD)/avionics.rom $(H7_FLASH_ADDR)
+	$(H7_FLASH_TOOL) $(H7_FLASH_FLAGS) --reset write $(NUCLEO_BUILD)/avionics.rom $(H7_FLASH_ADDR)
 
 flash-radio: nucleo-radio
-	$(H7_FLASH_TOOL) --reset write $(NUCLEO_BUILD)/radio.rom $(H7_FLASH_ADDR)
+	$(H7_FLASH_TOOL) $(H7_FLASH_FLAGS) --reset write $(NUCLEO_BUILD)/radio.rom $(H7_FLASH_ADDR)
 
 flash-payload: run-payload
 

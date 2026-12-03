@@ -7,6 +7,9 @@
 #include <comms_buffers.h>
 #include <string.h>
 
+#define TELEMETRY_POLL_INTERVAL_MS (2U * TELEMETRY_SAMPLE_INTERVAL_MS)
+#define IMAGE_POLL_INTERVAL_MS 100U
+
 volatile unsigned int debug_spi_requests;
 volatile unsigned int debug_spi_errors;
 volatile unsigned int debug_images_sent;
@@ -44,6 +47,8 @@ static int retry_pending[2];
 static uint32_t telemetry_sequence, telemetry_ack;
 static uint32_t image_sequence, image_crc, last_image_id;
 static uint32_t image_progress_at;
+static uint32_t last_image_poll;
+static uint32_t last_telemetry_poll;
 static uint32_t last_telemetry_print;
 static uint32_t latest_telemetry[TELEMETRY_WORDS];
 static int latest_telemetry_valid;
@@ -147,7 +152,7 @@ static int reply_matches(const uint8_t *frame, uint8_t opcode, uint32_t expected
 
     return frame && image_frame_valid(frame) &&
         frame[4] == (opcode | IMAGE_RESPONSE_FLAG) &&
-        frame[5] == IMAGE_STATUS_OK && image_get_u32(frame + 8) == expected;
+        image_get_u32(frame + 8) == expected;
 }
 
 static int finish_telemetry(const uint8_t *frame, uint32_t now) {
@@ -161,6 +166,7 @@ static int finish_telemetry(const uint8_t *frame, uint32_t now) {
     } else if (telemetry_phase == TELEMETRY_REPLY) {
 
         if (!reply_matches(frame, TELEMETRY_OP_READ, telemetry_sequence) ||
+            frame[5] != IMAGE_STATUS_OK ||
             image_get_u16(frame + 6) != TELEMETRY_DATA_SIZE ||
             image_get_u32(frame + 20) != TELEMETRY_DATA_SIZE ||
             image_get_u32(frame + 12) != image_get_u32(frame + IMAGE_SPI_DATA_OFFSET))
@@ -214,6 +220,16 @@ static int finish_image_info(const uint8_t *frame) {
     if (!reply_matches(frame, IMAGE_OP_INFO, image_sequence))
         return -1;
 
+    if (frame[5] == IMAGE_STATUS_NO_IMAGE) {
+
+        image_phase = IMAGE_IDLE;
+
+        return 0;
+    }
+
+    if (frame[5] != IMAGE_STATUS_OK)
+        return -1;
+
     const uint32_t id = image_get_u32(frame + 12);
 
     if (id && id == last_image_id) {
@@ -240,6 +256,7 @@ static int finish_image_read(const uint8_t *frame) {
 
     if (!reply_matches(frame, IMAGE_OP_READ, image_sequence) ||
 
+        frame[5] != IMAGE_STATUS_OK ||
         image_get_u16(frame + 6) != count ||
         image_get_u32(frame + 12) != comms_image_buffer.image_id ||
         image_get_u32(frame + 16) != offset ||
@@ -326,7 +343,7 @@ static int finish_image(const uint8_t *frame) {
 
         case IMAGE_RELEASE_REPLY:
 
-            if (!reply_matches(frame, IMAGE_OP_RELEASE, image_sequence))
+            if (!reply_matches(frame, IMAGE_OP_RELEASE, image_sequence) || frame[5] != IMAGE_STATUS_OK)
                 return -1;
 
             image_phase = IMAGE_IDLE;
@@ -441,13 +458,6 @@ static int start_telemetry(uint32_t now) {
 
     const enum payload_spi_target target = PAYLOAD_SPI_TARGET_AVIONICS;
 
-    if (!payload_spi_target_pending(target)) {
-
-        telemetry_phase = TELEMETRY_IDLE;
-
-        return 0;
-    }
-
     if (!retry_due(target, now))
         return 0;
 
@@ -457,10 +467,18 @@ static int start_telemetry(uint32_t now) {
     if (telemetry_phase == TELEMETRY_REPLY)
         return start_frame(target, IMAGE_OP_NOP, 0, 0);
 
-    if (comms_telemetry_buffer.flags & COMMS_BUFFER_READY)
-        return start_frame(target, TELEMETRY_OP_READ, 0, 0);
+    /* PENDING requests immediate service. Periodic reads also recover when
+     * that signal never reaches Comms. CS/READY still gates each SPI frame. */
+    if (!payload_spi_target_pending(target) &&
+        (uint32_t)(now - last_telemetry_poll) < TELEMETRY_POLL_INTERVAL_MS)
+        return 0;
 
-    return 0;
+    if (!(comms_telemetry_buffer.flags & COMMS_BUFFER_READY) ||
+        !start_frame(target, TELEMETRY_OP_READ, 0, 0))
+        return 0;
+
+    last_telemetry_poll = now;
+    return 1;
 }
 
 static void start_image(uint32_t now) {
@@ -478,8 +496,12 @@ static void start_image(uint32_t now) {
 
         case IMAGE_IDLE:
 
-            if ((comms_image_buffer.flags & COMMS_BUFFER_READY) && payload_spi_target_pending(target))
-                start_frame(target, IMAGE_OP_INFO, last_image_id, 0);
+            /* READY protects the frame. PENDING skips the polling interval. */
+            if ((comms_image_buffer.flags & COMMS_BUFFER_READY) &&
+                (payload_spi_target_pending(target) ||
+                 (uint32_t)(now - last_image_poll) >= IMAGE_POLL_INTERVAL_MS) &&
+                start_frame(target, IMAGE_OP_INFO, last_image_id, 0))
+                last_image_poll = now;
 
             break;
 
@@ -561,7 +583,10 @@ int main(void) {
 
     comms_buffers_init();
 
-    last_telemetry_print = uptime_ms() - TELEMETRY_INTERVAL_MS;
+    const uint32_t now = uptime_ms();
+    last_image_poll = now - IMAGE_POLL_INTERVAL_MS;
+    last_telemetry_poll = now - TELEMETRY_POLL_INTERVAL_MS;
+    last_telemetry_print = now - TELEMETRY_INTERVAL_MS;
 
     uart_printf("Radio: interrupt-driven SPI, UART %d baud\n", IMAGE_UART_BAUD);
 

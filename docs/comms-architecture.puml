@@ -126,7 +126,8 @@ C->P: NOP
 P-->C: RELEASE reply
 }}
 
-start_image() sends a new INFO when Payload is ready, an offer is pending, and the image buffer is free. The receiver validates reply
+start_image() sends a new INFO when Payload is ready and the image buffer is free. It services PENDING immediately and polls every
+100 ms when PENDING is low. The receiver validates reply
 opcode, status, sequence, image ID, offset, and lengths, then pipelines the next READ when more data remains. The UART consumer can
 report a completed buffer as soon as it is published, independently of the remaining RELEASE exchanges.
 
@@ -137,7 +138,7 @@ participant "Comms telemetry receiver" as C
 participant "Avionics SPI1 slave" as A
 participant "Comms telemetry buffer" as B
 participant "UART output" as U
-note over C,A: Start when PENDING is high and the SPI and receive buffers are free
+note over C,A: When the SPI and receive buffers are free, service PENDING immediately\nor poll at twice the Avionics sampling interval
 C->A: READ with request sequence
 C->A: NOP to retrieve reply
 A-->C: READ reply with sample counter and 16 words
@@ -158,7 +159,7 @@ C->U: Report the latest sample when the print interval elapses
 <#DBE7F4>|= Function or state |= Behavior |
 | start_frame(), complete_transfer() | Builds and seals a request, records the selected target and wire sequence, then acquires the received\nframe after the driver finishes. Dispatches it to the matching receiver and releases the SPI receive\nbuffer. |
 | start_telemetry(), finish_telemetry() | Uses IDLE → REPLY → ACK for READ, reply retrieval, and acknowledgement. It checks the reply length and\ncounter, suppresses repeated counter/timestamp pairs, and still acknowledges a repeated sample. |
-| retry_at[], image_progress_at | Transfer failure resets the affected receiver and sets a 2 ms retry delay. Payload failure also aborts an\nin-progress image buffer. A separate configurable image-progress timeout defaults to 250 ms. |
+| retry_at[], image_progress_at | Transfer failure resets the affected receiver and sets a 2 ms retry delay. Payload failure also aborts an\nin-progress image buffer. The image-progress timeout allows for SD I/O and card-ready delays. |
 | comms_image_append(), comms_image_data() | Appends at the exact next offset and rejects writes beyond the announced length. The read API exposes a\ncontiguous slice only while a consumer holds the record. The first up to 480 KiB is in AXI SRAM and the\nrest is in D2 SRAM. |
 | service_telemetry_output(), handle_image() | Copies accepted telemetry into latest_telemetry[] and prints it at the reporting interval, which defaults\nto 10 s. For JPEGs, the current output path prints the image ID and byte count, plus CRC details when\nenabled, and releases the buffer. |
 | uart_enable_async(), uart_write_byte() | Use the UART driver's interrupt-drained, 1,024-byte transmit ring. When the ring is full, new bytes are\ndropped. Comms requests the configured 921,600 baud default. The H753 implementation of uart_set_baud()\nsupports the Nucleo build. The default non-Nucleo build reports a baud setup failure and exits main()\nbefore entering the SPI service loop. |

@@ -27,6 +27,7 @@
 #define LINK_PENDING_PORT LINK_GPIO_PORT(AVIONICS_SPI_PENDING_GPIO_PORT)
 #define LINK_PENDING_PIN AVIONICS_SPI_PENDING_GPIO_PIN
 #else
+#define LINK_SPI_IRQ 35U
 struct target_pins {
     uintptr_t cs_port;
     unsigned int cs_pin;
@@ -123,7 +124,12 @@ void EXTI15_10_IRQHandler(void) { exti_interrupt(0xFC00U); }
 
 #if !defined(LINK_SLAVE)
 void SPI1_IRQHandler(void) {
-    LINK_REG(0x10U) = 0;
+    /* The service loop owns EOT and error flags. Mask the IRQ until it can
+     * inspect those flags and release CS, even if the source stays pending. */
+    h7_irq_disable(LINK_SPI_IRQ);
+#if defined(__arm__) || defined(__thumb__)
+    __asm volatile ("dsb sy\nisb sy" ::: "memory");
+#endif
     wake_link();
 }
 #endif
@@ -406,7 +412,6 @@ int payload_spi_init(void) {
         exti_pin(targets[i].pending_port, targets[i].pending_pin);
     }
     master_phase = MASTER_IDLE;
-    h7_irq_enable(35U);
 #endif
     alternate(LINK_GPIOA, 5U, 2U); // Hold SCK low during peripheral reset.
 #if !defined(LINK_SLAVE)
@@ -492,21 +497,37 @@ static void start_clocks(uint32_t now) {
     const uint32_t frame_ms = (PAYLOAD_SPI_SIZE * 8000U + PAYLOAD_SPI_MASTER_CLOCK_HZ - 1U) /
                              PAYLOAD_SPI_MASTER_CLOCK_HZ;
     master_phase = MASTER_TRANSFER;
+
     master_deadline = now + frame_ms + COMMS_SPI_FRAME_TIMEOUT_MS;
+
+    h7_irq_clear(LINK_SPI_IRQ);
+
     LINK_REG(0x10U) = SPI_SR_EOT | SPI_SR_ERRORS;
+
+    h7_irq_enable(LINK_SPI_IRQ);
+
     LINK_REG(0x00U) |= SPI_CR1_CSTART;
 }
 
 static void release_selection(uint32_t now, int result) {
+
     const struct target_pins *pins = &targets[master_target];
+
+    h7_irq_disable(LINK_SPI_IRQ);
+
     LINK_REG(0x10U) = 0;
+
     if (result < 0)
         LINK_REG(0x00U) &= ~SPI_CR1_SPE;
+
     GPIO_BSRR(pins->cs_port) = pins->cs_mask;
+
     if (result > 0)
         payload_spi_dma_complete(0);
+
     else
         payload_spi_rx_buffer.status = PAYLOAD_SPI_RX_ERROR;
+
     stop_link();
 
     master_result = result;
@@ -669,8 +690,12 @@ int payload_spi_service(uint8_t out[PAYLOAD_SPI_SIZE]) {
     int status = payload_spi_dma_status();
     /* N6 also publishes from its DMA IRQ. This is idempotent and lets the
      * polling H7 slave use the same receive-buffer/READY handshake. */
-    if (status)
-        payload_spi_dma_complete(status < 0);
+    if (status < 0)
+        payload_spi_dma_complete(1);
+#if !defined(CUBESAT_AVIONICS_SPI_SLAVE)
+    else if (status > 0)
+        payload_spi_dma_complete(0);
+#endif
     if (LINK_REG(0x14U) & SPI_SR_ERRORS)
         payload_spi_dma_complete(1);
     if (!(GPIO_IDR(LINK_CS_PORT) & LINK_CS_MASK)) {
@@ -701,6 +726,12 @@ int payload_spi_service(uint8_t out[PAYLOAD_SPI_SIZE]) {
 #endif
     if (!status && !selected && payload_spi_rx_buffer.status != PAYLOAD_SPI_RX_ERROR)
         return 0;
+#if defined(CUBESAT_AVIONICS_SPI_SLAVE)
+    /* The master waits for READY to fall before selecting again. Publish a
+     * completed frame after observing deselection and before dropping READY. */
+    if (status == 1)
+        payload_spi_dma_complete(0);
+#endif
     stop_link();
 #if defined(CUBESAT_AVIONICS_SPI_SLAVE)
     selected = 0;
