@@ -102,7 +102,9 @@ int main(void) {
 
     board_init();
 
+#if PAYLOAD_SAVE_TO_SD
     payload_storage_init();
+#endif
 
     spi_initialized = payload_spi_init() == 0;
 

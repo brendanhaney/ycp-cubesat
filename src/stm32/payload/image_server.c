@@ -7,7 +7,7 @@
 #include "image_protocol.h"
 #include "stm32n6xx_hal.h"
 
-static payload_saved_image_t snapshot;
+static payload_image_offer_t snapshot;
 static int snapshot_active;
 static uint8_t cached_response[IMAGE_SPI_FRAME_SIZE];
 static uint8_t cached_request[IMAGE_SPI_FRAME_SIZE];
@@ -33,7 +33,7 @@ volatile uint32_t debug_images_delivered;
 
 static void clear_snapshot(void) {
     snapshot_active = 0;
-    payload_pin_saved_image(NULL);
+    payload_pin_image(NULL);
     read_progress = 0;
     disk_length = 0;
     cached_valid = 0;
@@ -60,9 +60,9 @@ static void expire_snapshot(void) {
 }
 
 int image_server_offer_pending(void) {
-    payload_saved_image_t latest;
+    payload_image_offer_t latest;
     expire_snapshot();
-    return snapshot_active || (payload_get_latest_saved_image(&latest) && latest.image_id != delivered_id);
+    return snapshot_active || (payload_get_latest_image(&latest) && latest.image_id != delivered_id);
 }
 
 void image_server_init(uint8_t response[IMAGE_SPI_FRAME_SIZE]) {
@@ -115,10 +115,10 @@ int image_server_handle(const uint8_t request[IMAGE_SPI_FRAME_SIZE],
     if (image_get_u16(request + 6) != 0 || request[5] != 0) {
         status = IMAGE_STATUS_BAD_REQUEST;
     } else if (command == IMAGE_OP_INFO) {
-        payload_saved_image_t latest;
+        payload_image_offer_t latest;
         debug_image_info_requests++;
         clear_snapshot();
-        if (!payload_get_latest_saved_image(&latest)) {
+        if (!payload_get_latest_image(&latest)) {
             status = IMAGE_STATUS_NO_IMAGE;
         } else {
             image_put_u32(response + 12, latest.image_id);
@@ -129,7 +129,7 @@ int image_server_handle(const uint8_t request[IMAGE_SPI_FRAME_SIZE],
                 snapshot = latest;
                 snapshot_active = 1;
 
-                payload_pin_saved_image(snapshot.data);
+                payload_pin_image(snapshot.data);
 
             } else {
 

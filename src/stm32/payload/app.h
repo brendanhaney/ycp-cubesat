@@ -21,6 +21,8 @@
 
 #include <stdint.h>
 
+#include "config.h"
+
 #define USE_DCACHE
 
 typedef enum {
@@ -47,14 +49,16 @@ typedef struct {
     uint32_t length;
     uint32_t crc32;
     const uint8_t *data; /* NULL when served from SD. */
-} payload_saved_image_t;
+} payload_image_offer_t;
 
 payload_status_t payload_camera_init(void);
 payload_status_t payload_camera_poll(void);
 payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms);
+#if PAYLOAD_SAVE_TO_SD
 payload_status_t payload_save_jpeg(const payload_image_t *image);
-int payload_get_latest_saved_image(payload_saved_image_t *image);
-void payload_pin_saved_image(const uint8_t *data);
+#endif
+int payload_get_latest_image(payload_image_offer_t *image);
+void payload_pin_image(const uint8_t *data);
 void payload_service_background(void);
 void payload_service_io(void);
 void payload_release_image(void);

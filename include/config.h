@@ -84,6 +84,10 @@
 #ifndef PAYLOAD_UART_BAUD
 #define PAYLOAD_UART_BAUD 115200U
 #endif
+// Set to 0 to offer JPEGs to comms directly from RAM.
+#ifndef PAYLOAD_SAVE_TO_SD
+#define PAYLOAD_SAVE_TO_SD 0
+#endif
 #ifndef PAYLOAD_FIRST_IMAGE_NUM
 #define PAYLOAD_FIRST_IMAGE_NUM 1U
 #endif

@@ -58,6 +58,7 @@
 #endif
 #if (PAYLOAD_AUTO_EXPOSURE != 0 && PAYLOAD_AUTO_EXPOSURE != 1) || \
     (PAYLOAD_AUTO_WHITE_BALANCE != 0 && PAYLOAD_AUTO_WHITE_BALANCE != 1) || \
+    (PAYLOAD_SAVE_TO_SD != 0 && PAYLOAD_SAVE_TO_SD != 1) || \
     (PAYLOAD_STORAGE_STARTUP_TESTS != 0 && PAYLOAD_STORAGE_STARTUP_TESTS != 1)
 #error "Payload feature switches must be 0 or 1"
 #endif
