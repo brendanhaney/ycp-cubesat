@@ -84,8 +84,9 @@
 #ifndef PAYLOAD_UART_BAUD
 #define PAYLOAD_UART_BAUD 115200U
 #endif
-#ifndef IMAGE_TRANSFER_TIMEOUT_MS
-#define IMAGE_TRANSFER_TIMEOUT_MS 300U
+// Set to 0 to offer JPEGs to comms directly from RAM.
+#ifndef PAYLOAD_SAVE_TO_SD
+#define PAYLOAD_SAVE_TO_SD 0
 #endif
 #ifndef PAYLOAD_FIRST_IMAGE_NUM
 #define PAYLOAD_FIRST_IMAGE_NUM 1U
@@ -106,6 +107,16 @@
 #ifndef PAYLOAD_SD_READY_TIMEOUT_MS
 #define PAYLOAD_SD_READY_TIMEOUT_MS 3000U
 #endif
+
+/* An SD-backed reply can be deferred until the current SD operation ends.
+ * Keep the Payload snapshot alive longer than Comms waits for progress. */
+#ifndef COMMS_IMAGE_REQUEST_TIMEOUT_MS
+#define COMMS_IMAGE_REQUEST_TIMEOUT_MS (PAYLOAD_SD_IO_TIMEOUT_MS + PAYLOAD_SD_READY_TIMEOUT_MS + 250U)
+#endif
+#ifndef IMAGE_TRANSFER_TIMEOUT_MS
+#define IMAGE_TRANSFER_TIMEOUT_MS (COMMS_IMAGE_REQUEST_TIMEOUT_MS + 50U)
+#endif
+
 // Root listing, sample file reads and CSAT.TXT write during startup
 #ifndef PAYLOAD_STORAGE_STARTUP_TESTS
 #define PAYLOAD_STORAGE_STARTUP_TESTS 0
@@ -146,9 +157,6 @@
 #define SPI_DEMO_MASTER_MBR 7U
 #endif
 
-#ifndef COMMS_IMAGE_REQUEST_TIMEOUT_MS
-#define COMMS_IMAGE_REQUEST_TIMEOUT_MS 250U
-#endif
 #ifndef COMMS_SPI_FRAME_TIMEOUT_MS
 #define COMMS_SPI_FRAME_TIMEOUT_MS 5U
 #endif

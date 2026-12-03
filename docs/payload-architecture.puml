@@ -1,0 +1,230 @@
+@startcreole
+
+!$accent = "#2459a7"
+!$pale = "#e9f2ff"
+
+<size:34><font:SansSerif><color:#10253e><b>Payload firmware architecture</b></color></font></size>
+<size:18><font:SansSerif><color:#435873>Camera capture, JPEG encoding, SD storage, and SPI image service</color></font></size>
+**STM32N657** · Build targets payload
+
+Payload owns the camera, hardware JPEG encoder, microSD, and SPI5 slave. Main initializes storage and the image server before starting
+capture. If camera initialization fails, main keeps servicing SPI and marks the error on the red LED.
+
+== <color:#245078><font:SansSerif>Component overview</font></color>
+{{
+!includesub firmware-uml-shared.iuml!GRAPH_STYLE
+skinparam ComponentBackgroundColor $pale
+skinparam ComponentBorderColor #7B91A8
+skinparam PackageBorderColor #9AAFC6
+component "Comms firmware\nSPI master" as Comms
+
+package "Payload firmware (STM32N6)" {
+    component "Payload main loop\nmain.c" as Main
+    component "SPI transport\npayload_spi.c" as Transport
+    component "Image server\nimage_server.c" as Server
+    component "Capture & JPEG\napp.c" as Capture
+    component "SD storage\nFatFs / SDMMC" as Storage
+}
+
+Comms - Transport : SPI image protocol
+Main ..> Transport
+Main ..> Server
+Main ..> Capture
+Server .> Capture : Latest image
+Server ..> Storage : Read JPEG
+Capture ..> Storage : Save JPEG
+}}
+
+== <color:#245078><font:SansSerif>Modules and runtime objects</font></color>
+{{
+!includesub firmware-uml-shared.iuml!CLASS_STYLE
+class PayloadMain {
+    -int spi_initialized
+    -int spi_reply_deferred
+    -uint8_t spi_response[256]
+    +main()
+    +payload_service_background()
+    +payload_service_io()
+}
+class CaptureApp {
+    -capture_buffer[2]
+    -uint32_t active_capture
+    -int held_capture
+    -uint32_t capture_armed
+    -uint32_t isp_pending
+    -payload_saved_image_t latest_saved_image
+    -const uint8_t* pinned_jpeg
+    +payload_camera_init()
+    +payload_camera_poll()
+    +app_capture_step(automatic_capture)
+    +payload_take_jpeg(image, timeout_ms)
+    +payload_save_jpeg(image)
+    +payload_get_latest_saved_image(image)
+    +payload_pin_saved_image(data)
+    +payload_release_image()
+}
+class CameraPipe {
+    +CAM_Init(conf)
+    +CAM_CapturePipe_Start(dst, mode)
+    +CAM_IspUpdate()
+}
+class JPEGEncoder {
+    -jpg_ctx_t jpg_ctx
+    -mcu_buffer
+    +JPG_Init(conf)
+    +JPG_Encode(dst, src, dst_size, src_size)
+}
+class ImageServer {
+    -payload_saved_image_t snapshot
+    -int snapshot_active
+    -uint32_t delivered_id
+    -uint32_t read_progress
+    -uint32_t last_activity
+    -cached_request and cached_response
+    -disk_window and deferred_request
+    +image_server_offer_pending()
+    +image_server_handle(request, response)
+    +image_server_read_reply(response)
+    +image_server_close_file()
+}
+class SDStorage {
+    -FATFS debug_fatfs
+    -SD_HandleTypeDef hsd2
+    -int sd_result
+    -int sd_io_fault
+    +payload_storage_init()
+    +disk_read(pdrv, buff, sector, count)
+    +disk_write(pdrv, buff, sector, count)
+    +disk_ioctl(pdrv, cmd, buff)
+}
+PayloadMain ..> CaptureApp : schedules capture
+PayloadMain ..> ImageServer : dispatches SPI requests
+PayloadMain ..> SPI5 : stages and receives frames
+PayloadMain ..> SDStorage : initializes card and mount
+CaptureApp ..> CameraPipe : configures and polls ISP
+CameraPipe ..> CaptureApp : frame and VSYNC callbacks
+CaptureApp ..> JPEGEncoder : encodes held frame
+CaptureApp ..> FatFs : creates and writes JPEG
+ImageServer ..> CaptureApp : snapshots metadata and pins cache
+ImageServer ..> FatFs : reads uncached JPEG data
+FatFs ..> SDStorage : calls disk I/O adapter
+}}
+
+app.c owns the active frame, the held frame, and the most recently saved image. image_server.c owns an independent snapshot of a saved
+image for the duration of an SPI transfer. A cached snapshot pins one of the two saved-JPEG buffers so another capture can save into
+the other buffer. A snapshot with no cache pointer reads by filename.
+
+== <color:#245078><font:SansSerif>Capture and save a frame</font></color>
+{{
+!includesub firmware-uml-shared.iuml!SEQUENCE_STYLE
+participant "Payload main" as Main
+participant "Capture app" as App
+participant "Camera and DCMIPP" as Cam
+participant "JPEG driver" as JPG
+participant "FatFs and SDMMC2" as SD
+Main->App: app_capture_step
+App->App: Wait for ISP settling if configured and arm capture
+Cam-->App: Frame IRQ callback
+App->Cam: Switch DCMIPP to the other raw buffer
+App->App: Mark completed buffer held
+App->JPG: JPG_Encode held raw frame
+JPG-->App: JPEG byte count
+App->SD: Create new image file and write batches
+SD-->App: Successful close after all bytes written
+App->App: Publish saved metadata and optional cached bytes
+alt Debugger requested capture
+App->App: Set capture ready and wait for release
+else Automatic capture
+App->App: Release held frame
+end
+}}
+
+During capture waits and SD writes the app services SPI where possible. JPG_Encode() services the background SPI path between
+raw-to-MCU conversions, then calls the hardware encoder. The DCMIPP VSYNC callback queues an ISP update for payload_camera_poll(), and
+the frame-complete callback changes which buffer DCMIPP owns before main uses the completed frame.
+
+== <color:#245078><font:SansSerif>Serve an image snapshot</font></color>
+{{
+!includesub firmware-uml-shared.iuml!SEQUENCE_STYLE
+participant "SPI5 receive buffer" as SPI
+participant "Payload main" as Main
+participant "Image server" as Server
+participant "Capture app" as App
+participant "FatFs and SDMMC2" as SD
+SPI-->Main: Completed INFO request
+Main->Server: image_server_handle
+Server->App: Read latest saved record and pin cache if present
+Server-->Main: INFO response and snapshot ID
+Main->SPI: Stage reply for later exchange
+SPI-->Main: Completed READ request
+Main->Server: image_server_handle
+alt RAM cache or populated disk window
+Server-->Main: Return requested chunk
+else Disk window miss
+Server-->Main: IMAGE_REPLY_NEEDS_STORAGE
+Main->Server: image_server_read_reply in full I/O service
+Server->SD: Open or seek file and fill disk window
+SD-->Server: Window bytes or I/O error
+Server-->Main: Complete deferred reply
+end
+Main->SPI: Stage reply for later exchange
+SPI-->Main: Completed RELEASE request
+Main->Server: image_server_handle
+Server->App: Clear the pinned cache pointer
+Server-->Main: RELEASE response
+Main->SPI: Stage reply for later exchange
+note over Main,Server: Inactivity can also expire the snapshot
+}}
+
+== <color:#245078><font:SansSerif>Significant functions and state</font></color>
+<#DBE7F4>|= Function or state |= Behavior |
+| Setup_Mpu(), board_init() | Set the cache policy for shared buffers and bring up board clocks, interrupts, security, and SRAM.\nBoard initialization also checks the I/O configuration fuses, programs missing bits, and halts on a\nfuse read, program, or verification failure. |
+| CAM_Init(), CAM_CapturePipe_Start() | Configure the IMX335 middleware, crop and DCMIPP capture path, and start continuous YUV422 capture. The\napp defaults to 800 × 480 at 30 fps. |
+| JPG_Encode(), jpg_ctx, mcu_buffer | Converts eight rows at a time to 4:2:2 JPEG input, invokes the HAL encoder, and takes the encoded length\nfrom its callback. On HAL failure it reinitializes the encoder. |
+| JPEG_SaveToSD(), occupied_images, next_image_num | Scans existing filenames on first save, finds a free number, creates a fresh file, and writes in up to 16\nKiB batches. Publishes latest_saved_image after a successful write and close. |
+| payload_storage_init(), disk_read(), disk_write() | Initializes and mounts drive 0:. The FatFs disk adapter uses a 32-sector DMA staging buffer, waits for\nSDMMC2 callbacks with a timeout, and waits for the card to become ready after writes. |
+| payload_service_background(), payload_service_io() | Background service handles SPI frames while storage is busy and suppresses further handling when a reply\nneeds SD work. Full service closes obsolete files and completes deferred reads when called from the main\nor capture loop. |
+| image_server_handle() | Returns 1 when it fills the response buffer, 0 when there is no new reply, and IMAGE_REPLY_NEEDS_STORAGE\n(-1) when full I/O service must fill the disk window first. Response status travels separately in the SPI\nframe. |
+| cached_request, cached_response, read_progress,\nlast_activity | A repeated identical request can replay its response. Contiguous READs advance progress, and RELEASE\nmarks the image delivered only after the full snapshot was read. The snapshot inactivity timeout exceeds\nthe Comms image-progress timeout so a deferred SD read can finish. |
+| debug_capture_request, debug_capture_ready,\ndebug_capture_release | The optional debugger handshake requests a capture and holds it for inspection, then releases it.\nAddress, length, capture result, and save stage are available in the associated debugger symbols. |
+
+!includesub firmware-uml-shared.iuml!SPI_LIFECYCLE
+
+!includesub firmware-uml-shared.iuml!SPI_SCHEMA
+
+== <color:#245078><font:SansSerif>Image record ownership</font></color>
+{{
+!includesub firmware-uml-shared.iuml!CLASS_STYLE
+class payload_image_t {
+    +const uint8_t* data
+    +uint32_t length
+    +uint32_t width
+    +uint32_t height
+}
+class payload_saved_image_t {
+    +char filename[20]
+    +uint32_t image_id
+    +uint32_t length
+    +uint32_t crc32
+    +const uint8_t* data
+}
+CaptureApp ..> payload_image_t : returns current JPEG view
+CaptureApp *-- payload_saved_image_t : latest_saved_image
+ImageServer *-- payload_saved_image_t : snapshot copy
+ImageServer ..> CaptureApp : pins cached bytes
+}}
+
+== <color:#245078><font:SansSerif>Payload records and persistent storage</font></color>
+<#DBE7F4>|= Record or layout |= Fields and ownership |
+| payload_image_t | data points into the current JPEG output buffer. length is the encoded byte count. width and height are the configured dimensions. The\napp releases the held capture through payload_release_image(). |
+| payload_saved_image_t | filename[20], image_id, length, crc32, and nullable data. The capture app publishes this record after a full save. The image server\ncopies it into snapshot. A non-null pointer identifies a RAM cache slot. A null pointer indicates the need to read the file. |
+| Raw camera frame | Packed YUV422 in Y0 Cb Y1 Cr order. Two buffers each hold width × height × 2 bytes. The defaults give 768,000 bytes per buffer. DCMIPP\nwrites the active buffer. The app reads the held one. |
+| JPEG staging and readback | The encoder uses a raw-sized MCU staging buffer in AXI SRAM3/4 and an output buffer in AXI SRAM5/6. Two saved-image caches hold up to\n144 KiB each. For uncached images, the server reads a 14 KiB window through FatFs. |
+| JPEG file | FatFs drive 0: stores encoded JPEG bytes under IMAGE001.JPG through IMAGE999.JPG and IMG01000.JPG through IMG99999.JPG with the default\nrange. The numeric suffix is the image ID. RAM metadata starts empty at boot and updates after a successful save. The first save scans\nexisting filenames for occupancy. |
+| SD block interface | 512-byte sectors and a DMA staging buffer of up to 32 sectors. disk_ioctl() supports synchronization, sector count, and sector size. |
+| Debugger capture interface | Write debug_capture_request to request a frame. Poll debug_capture_ready and debug_capture_status, then read debug_capture_addr and\ndebug_capture_len or debug_jpeg_addr and debug_jpeg_len. Write debug_capture_release to let capture continue. debug_jpeg_sd_* reports\nsave progress and outcome. |
+
+payload_status_t records the capture result as 0 OK, -1 BUSY, -2 TIMEOUT, -3 CAMERA_ERROR, -4 JPEG_ERROR, -5 STORAGE_ERROR, -6
+INVALID_ARGUMENT, or -7 NOT_INITIALIZED. The app also publishes this value through debug_capture_status.
+
+@endcreole

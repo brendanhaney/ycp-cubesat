@@ -29,9 +29,13 @@
 #include "stm32n6xx_hal.h"
 #include "stm32n6xx_nucleo.h"
 #include "utils.h"
-#include "ff.h"
 #include "image_protocol.h"
+#if PAYLOAD_SAVE_TO_SD
+#include "ff.h"
 #include "storage.h"
+#else
+#include "image_server.h"
+#endif
 
 #define CAPT_BUFFER_NB 2
 
@@ -39,9 +43,11 @@ static uint8_t capture_buffer[CAPT_BUFFER_NB][MAX_IMG_FRAME_SIZE] ALIGN_32 IN_CA
 static uint8_t debug_jpeg_buffer[MAX_IMG_FRAME_SIZE] ALIGN_32
     __attribute__((section(".sram56_bss")));
 
+#if PAYLOAD_SAVE_TO_SD
 #define SAVED_JPEG_CACHE_BYTES (144U * 1024U)
 static uint8_t saved_jpeg_a[SAVED_JPEG_CACHE_BYTES] ALIGN_32 __attribute__((section(".sram34_bss")));
 static uint8_t saved_jpeg_b[SAVED_JPEG_CACHE_BYTES] ALIGN_32 __attribute__((section(".sram56_bss")));
+#endif
 static const uint8_t *pinned_jpeg;
 
 static volatile uint32_t isp_pending;
@@ -50,10 +56,14 @@ static volatile uint32_t camera_error;
 static volatile int held_capture = -1;
 static uint32_t active_capture;
 static int camera_initialized;
-static payload_saved_image_t latest_saved_image;
+static payload_image_offer_t latest_image;
 static uint32_t next_image_num = PAYLOAD_FIRST_IMAGE_NUM;
+#if PAYLOAD_SAVE_TO_SD
 static uint8_t occupied_images[(PAYLOAD_MAX_SAVED_IMAGE_NUM - PAYLOAD_FIRST_IMAGE_NUM) / 8U + 1U];
 static int image_names_scanned;
+#else
+static uint32_t image_published_at;
+#endif
 #if CAPTURE_SETTLE_FRAMES > 0
 static uint32_t last_capture_isp_update;
 #endif
@@ -75,7 +85,9 @@ volatile uint32_t debug_jpeg_addr = 0;
 volatile uint32_t debug_jpeg_len = 0;
 
 /* JPEG-to-microSD debug variables */
+#if PAYLOAD_SAVE_TO_SD
 static FIL debug_jpeg_file;
+#endif
 
 volatile uint32_t debug_jpeg_sd_open = 0xFFFFFFFFU;
 volatile uint32_t debug_jpeg_sd_write = 0xFFFFFFFFU;
@@ -96,6 +108,28 @@ char debug_jpeg_sd_filename[20];
 
 volatile int32_t debug_capture_status;
 
+static void publish_jpeg(uint32_t image_id) {
+#if PAYLOAD_SAVE_TO_SD
+    const uint8_t *data = NULL;
+    if (debug_jpeg_len <= SAVED_JPEG_CACHE_BYTES) {
+        uint8_t *cache = pinned_jpeg == saved_jpeg_a ? saved_jpeg_b : saved_jpeg_a;
+        memcpy(cache, debug_jpeg_buffer, debug_jpeg_len);
+        data = cache;
+    }
+#else
+    const uint8_t *data = debug_jpeg_buffer;
+    image_published_at = HAL_GetTick();
+#endif
+
+    latest_image.image_id = image_id;
+    latest_image.length = debug_jpeg_len;
+#if IMAGE_CRC_ENABLED
+    latest_image.crc32 = image_crc32(debug_jpeg_buffer, debug_jpeg_len);
+#endif
+    latest_image.data = data;
+}
+
+#if PAYLOAD_SAVE_TO_SD
 static uint32_t saved_image_number(const char *name) {
     if (strlen(name) != 12U || strcmp(name + 8, ".JPG"))
         return 0;
@@ -221,26 +255,28 @@ static void JPEG_SaveToSD(void) {
     /* Count only fully successful saves */
     if (debug_jpeg_sd_write == FR_OK && debug_jpeg_sd_bytes == debug_jpeg_len &&
         debug_jpeg_sd_close == FR_OK) {
-        uint8_t *cache = NULL;
-        if (debug_jpeg_len <= SAVED_JPEG_CACHE_BYTES) {
-            cache = pinned_jpeg == saved_jpeg_a ? saved_jpeg_b : saved_jpeg_a;
-            memcpy(cache, debug_jpeg_buffer, debug_jpeg_len);
-        }
+        memcpy(latest_image.filename, debug_jpeg_sd_filename, sizeof(latest_image.filename));
+        publish_jpeg(debug_jpeg_sd_index);
         debug_jpeg_sd_saved_count++;
-        memcpy(latest_saved_image.filename, debug_jpeg_sd_filename,
-               sizeof(latest_saved_image.filename));
-        latest_saved_image.image_id = debug_jpeg_sd_index;
-        latest_saved_image.length = debug_jpeg_len;
-#if IMAGE_CRC_ENABLED
-        latest_saved_image.crc32 = image_crc32(debug_jpeg_buffer, debug_jpeg_len);
-#else
-        latest_saved_image.crc32 = 0;
-#endif
-        latest_saved_image.data = cache;
     }
 
     debug_jpeg_sd_done = 1;
 }
+#else
+static int jpeg_buffer_available(void) {
+    if (!latest_image.length)
+        return 1;
+
+    /* Keep the encoder buffer intact while comms is reading it. */
+    const int offer_pending = image_server_offer_pending();
+    if (pinned_jpeg ||
+        (offer_pending && (uint32_t)(HAL_GetTick() - image_published_at) < IMAGE_TRANSFER_TIMEOUT_MS))
+        return 0;
+
+    latest_image.length = 0;
+    return 1;
+}
+#endif
 
 static void app_display_info_header() {
     printf("========================================\n");
@@ -478,6 +514,7 @@ payload_status_t payload_take_jpeg(payload_image_t *image, uint32_t timeout_ms) 
     return PAYLOAD_OK;
 }
 
+#if PAYLOAD_SAVE_TO_SD
 payload_status_t payload_save_jpeg(const payload_image_t *image) {
 
     if (image == NULL || image->data != debug_jpeg_buffer || !debug_jpeg_ready ||
@@ -496,15 +533,16 @@ payload_status_t payload_save_jpeg(const payload_image_t *image) {
 
     return PAYLOAD_OK;
 }
+#endif
 
-int payload_get_latest_saved_image(payload_saved_image_t *image) {
-    if (image == NULL || latest_saved_image.length == 0)
+int payload_get_latest_image(payload_image_offer_t *image) {
+    if (image == NULL || latest_image.length == 0)
         return 0;
-    *image = latest_saved_image;
+    *image = latest_image;
     return 1;
 }
 
-void payload_pin_saved_image(const uint8_t *data) {
+void payload_pin_image(const uint8_t *data) {
 
     pinned_jpeg = data;
 
@@ -517,12 +555,23 @@ void app_capture_step(int automatic_capture) {
 
     if ((debug_capture_request || automatic_capture) && !debug_capture_ready) {
 
+#if !PAYLOAD_SAVE_TO_SD
+        if (!jpeg_buffer_available())
+            return;
+#endif
         payload_image_t image;
 
         debug_capture_status = payload_take_jpeg(&image, CAPTURE_TIMEOUT_MS);
 
-        if (debug_capture_status == PAYLOAD_OK)
+        if (debug_capture_status == PAYLOAD_OK) {
+#if PAYLOAD_SAVE_TO_SD
             debug_capture_status = payload_save_jpeg(&image);
+#else
+            publish_jpeg(next_image_num++);
+            if (next_image_num == 0)
+                next_image_num = 1;
+#endif
+        }
 
 #if PAYLOAD_CAPTURE_LED_MS > 0
         BSP_LED_On(LED_GREEN);

@@ -3,6 +3,7 @@ CC = arm-none-eabi-gcc
 endif
 CC ?= arm-none-eabi-gcc
 OBJCOPY ?= arm-none-eabi-objcopy
+PLANTUML ?= plantuml
 
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
@@ -14,6 +15,7 @@ H7_BUILD ?= $(BUILD)/stm32h7
 N6_BUILD ?= $(BUILD)/stm32n6
 RENODE_BUILD ?= $(BUILD)/renode
 NUCLEO_BUILD ?= $(BUILD)/nucleo-h753zi
+UML_BUILD ?= $(BUILD)/uml
 PAYLOAD_BOARD ?= NUCLEO-N657X0-Q
 RESC_DIR = ./venv
 
@@ -53,6 +55,11 @@ $(eval $(call firmware,radio,stm32h7,$(NUCLEO_BUILD),-DCUBESAT_NUCLEO_H753ZI))
 .PHONY: all avionics radio payload renode renode-avionics renode-radio renode-payload clean FORCE
 .PHONY: nucleo-avionics nucleo-radio nucleo-payload
 .PHONY: sim sim-headless sim-avionics sim-radio sim-payload test test-build test-platform
+.PHONY: uml
+
+uml:
+	@mkdir -p "$(UML_BUILD)"
+	$(PLANTUML) -charset UTF-8 -tsvg -nometadata -failfast2 -o "$(abspath $(UML_BUILD))" $(wildcard docs/*.puml)
 
 $(N6_BUILD)/payload.elf: FORCE
 	$(MAKE) -f scripts/payload.mk BUILD="$(N6_BUILD)" PAYLOAD_BOARD="$(PAYLOAD_BOARD)" "$@"
@@ -127,6 +134,7 @@ test-config:
 	python3 -B tests/test_config.py
 
 H7_FLASH_TOOL ?= st-flash
+H7_FLASH_FLAGS ?=
 H7_FLASH_ADDR ?= 0x08000000
 STM32_PROGRAMMER_BIN ?= $(HOME)/STMicroelectronics/STM32Cube/STM32CubeProgrammer/bin
 STM32_PROGRAMMER ?= $(or $(shell command -v STM32_Programmer_CLI 2>/dev/null),$(STM32_PROGRAMMER_BIN)/STM32_Programmer_CLI)
@@ -154,10 +162,10 @@ signed-payload: payload $(N6_BUILD)/payload.bin
 		-hv $(N6_HEADER_VERSION) $(N6_SIGN_ALIGN) -o "$(N6_BUILD)/payload-trusted.bin"
 
 flash-avionics: nucleo-avionics
-	$(H7_FLASH_TOOL) --reset write $(NUCLEO_BUILD)/avionics.rom $(H7_FLASH_ADDR)
+	$(H7_FLASH_TOOL) $(H7_FLASH_FLAGS) --reset write $(NUCLEO_BUILD)/avionics.rom $(H7_FLASH_ADDR)
 
 flash-radio: nucleo-radio
-	$(H7_FLASH_TOOL) --reset write $(NUCLEO_BUILD)/radio.rom $(H7_FLASH_ADDR)
+	$(H7_FLASH_TOOL) $(H7_FLASH_FLAGS) --reset write $(NUCLEO_BUILD)/radio.rom $(H7_FLASH_ADDR)
 
 flash-payload: run-payload
 

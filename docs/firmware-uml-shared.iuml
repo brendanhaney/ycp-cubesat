@@ -1,0 +1,121 @@
+' Shared styling, SPI framing, and telemetry definitions for the firmware SVGs.
+
+!startsub GRAPH_STYLE
+!pragma layout smetana
+skinparam backgroundColor transparent
+skinparam DefaultFontColor #10243C
+skinparam ArrowColor $accent
+skinparam shadowing false
+!endsub
+
+!startsub CLASS_STYLE
+!includesub firmware-uml-shared.iuml!GRAPH_STYLE
+skinparam ClassBackgroundColor $pale
+skinparam ClassBorderColor #7B91A8
+skinparam ClassAttributeFontName Monospaced
+skinparam classAttributeIconSize 0
+hide circle
+hide empty members
+!endsub
+
+!startsub SEQUENCE_STYLE
+skinparam backgroundColor transparent
+skinparam DefaultFontColor #10243C
+skinparam ArrowColor $accent
+skinparam ParticipantBackgroundColor $pale
+skinparam ParticipantBorderColor #7B91A8
+skinparam LifeLineBorderColor #9AAFC6
+skinparam NoteBackgroundColor $pale
+skinparam NoteBorderColor #9AAFC6
+skinparam shadowing false
+hide footbox
+!endsub
+
+!startsub SPI_LIFECYCLE
+== <color:#245078><font:SansSerif>SPI receive buffer lifecycle</font></color>
+{{
+!includesub firmware-uml-shared.iuml!GRAPH_STYLE
+skinparam StateBackgroundColor $pale
+skinparam StateBorderColor #7B91A8
+left to right direction
+[*] --> Idle
+Idle --> Receiving: DMA armed
+Receiving --> Ready: complete frame
+Receiving --> Error: DMA or SPI failure
+Ready --> Processing: receive_acquire
+Processing --> Idle: receive_release
+Error --> Receiving: next accepted exchange
+}}
+
+The state diagram follows one payload_spi_rx_buffer_t on one board. data holds the bytes, status controls ownership, and the driver's
+sequence increments on successful receive completion. That counter is independent of the request sequence encoded in the frame. DMA
+avoids overwriting a ready or processing buffer. Each reply travels in a later exchange than the command that produced it.
+
+SPI receive status uses idle 0, RECEIVING=0x01, READY=0x02, PROCESSING=0x04, and ERROR=0x08. Comms application buffer flags use
+READY=0x01, UPDATED=0x02, RECEIVING=0x04, HANDLING=0x08, and ERROR=0x10. A Comms record normally goes through READY → RECEIVING →
+UPDATED → HANDLING → READY. Aborting posts READY <U+007C> ERROR so the next receive can begin.
+!endsub
+
+!startsub SPI_SCHEMA
+== <color:#245078><font:SansSerif>SPI frame layout</font></color>
+Both SPI services use the fixed 256-byte YCI1 frame. Multi-byte integers are little-endian. image_frame_init() zeros the frame and
+writes its header. image_frame_seal() stores the CRC, and image_frame_valid() checks magic, payload length, and CRC. The receiver
+interprets the remaining fields according to the opcode.
+
+<#DBE7F4>|= Byte offset |= Size |= Field |= Meaning |
+| 0 | 4 | Magic | ASCII YCI1 |
+| 4 | 1 | Opcode | Request opcode. A reply has bit 0x80 set. |
+| 5 | 1 | Status | Requests use zero. See reply status values below. |
+| 6 | 2 | Data length | Number of meaningful bytes at offset 28, from 0 through 224. |
+| 8 | 4 | Request sequence | Assigned by Comms and echoed in the matching reply. |
+| 12 | 4 | Object ID | Image ID for image transfers. Sample counter for telemetry replies or ACKs. |
+| 16 | 4 | Offset | Byte offset for an image READ. |
+| 20 | 4 | Object length | Total JPEG byte count for image metadata, or 64 in a telemetry READ reply. |
+| 24 | 4 | Image CRC32 | Whole-JPEG CRC when IMAGE_CRC_ENABLED=1. Otherwise zero for images. Telemetry leaves this field zero. |
+| 28 | 224 | Data area | JPEG chunk, telemetry words, or zero padding. |
+| 252 | 4 | Frame CRC32 | CRC-32/ISO-HDLC over bytes 0–251, including padding. Frame CRC is always applied. |
+
+Comms controls a mode-0, full-duplex SPI bus with one chip select per target. PENDING tells Comms that application data is available.
+READY coordinates a frame exchange. Payload advertises readiness before selection and uses hardware NSS to gate MISO. Avionics asserts
+READY after software chip select goes low and releases its MISO pin when done. Comms waits for Avionics to release READY before reusing
+the shared bus.
+
+== <color:#245078><font:SansSerif>SPI commands and replies</font></color>
+Each exchange returns bytes staged before its incoming request was processed. Comms can send NOP to clock out a reply or pipeline a
+subsequent image READ. The sequence field ties the returned reply to its originating request.
+
+<#DBE7F4>|= Request opcode |= Service |= Field usage and reply |
+| 0x00 NOP | Both | Clocks out the staged reply without starting a new application operation. |
+| 0x01 INFO | Payload | Request object ID is the most recent image known to Comms. Reply gives the latest ID, byte length, and CRC\nfield. A different ID opens a snapshot for READ. |
+| 0x02 READ | Payload | Request carries snapshot image ID and byte offset. Reply carries that offset and up to 224 JPEG bytes, with the\nsnapshot ID, total size, and CRC field. |
+| 0x03 RELEASE | Payload | Ends the snapshot for the requested ID. An image is marked delivered when contiguous progress reached its\nlength. |
+| 0x10 READ | Avionics | Returns a 64-byte sample. The reply object's ID equals telemetry word 0. |
+| 0x11 ACK | Avionics | Request object ID is the accepted sample counter. Avionics clears PENDING when it still matches the latest\nsample. |
+
+Reply statuses are 0 OK, 1 BUSY, 2 NO_IMAGE, 3 STALE, 4 BAD_REQUEST, and 5 IO_ERROR. Payload handles unavailable, stale, and unreadable
+snapshots using these codes. The Avionics service returns BAD_REQUEST for an unsupported command in an otherwise valid frame.
+!endsub
+
+!startsub TELEMETRY_SCHEMA
+== <color:#245078><font:SansSerif>Telemetry data schema</font></color>
+The sample contains 16 little-endian 32-bit words. Offsets in this table are relative to byte 28 of the SPI frame. The C arrays use
+uint32_t slots. Sensor values and status codes in those slots are interpreted as signed where indicated.
+
+<#DBE7F4>|= Word index |= Data offset |= Field |= Type and units |
+| 0 | 0 | TELEMETRY_COUNTER | Unsigned sample counter |
+| 1 | 4 | TELEMETRY_TIME_MS | Unsigned Avionics uptime in ms |
+| 2 | 8 | TELEMETRY_TEMP1_STATUS | Signed TMP117 status |
+| 3 | 12 | TELEMETRY_TEMP1_MC | Signed millicelsius |
+| 4 | 16 | TELEMETRY_TEMP2_STATUS | Signed TMP117 status |
+| 5 | 20 | TELEMETRY_TEMP2_MC | Signed millicelsius |
+| 6 | 24 | TELEMETRY_BARO_STATUS | Signed MS5611 status |
+| 7 | 28 | TELEMETRY_PRESSURE_PA | Signed Pa |
+| 8 | 32 | TELEMETRY_BARO_CC | Signed centicelsius |
+| 9 | 36 | TELEMETRY_IMU_STATUS | Signed BMI270 status |
+| 10–12 | 40, 44, 48 | TELEMETRY_ACCEL_X_MG through TELEMETRY_ACCEL_Z_MG | Signed mg, in X/Y/Z order |
+| 13–15 | 52, 56, 60 | TELEMETRY_GYRO_X_MDPS through TELEMETRY_GYRO_Z_MDPS | Signed millidegrees per second, in X/Y/Z order |
+
+Status 0 marks a valid measurement. TMP117 and BMI270 can report 1 for a conversion that is still pending. I2C errors span -1 through
+-5. Driver-specific errors span -6 through -12. Consumers should pair readings with their status because an unsuccessful poll leaves
+the corresponding value slots at their initialized zero.
+!endsub

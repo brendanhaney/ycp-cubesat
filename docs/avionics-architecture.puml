@@ -1,0 +1,141 @@
+@startcreole
+
+!$accent = "#08786e"
+!$pale = "#e6f6f1"
+
+<size:34><font:SansSerif><color:#10253e><b>Avionics firmware architecture</b></color></font></size>
+<size:18><font:SansSerif><color:#435873>Sensor polling and SPI telemetry</color></font></size>
+**STM32H753** · Build targets avionics / nucleo-avionics
+
+Avionics owns the I2C2 sensor bus. The standalone target loops through sensor reads and a 10 ms delay.
+nucleo-avionics enables CUBESAT_AVIONICS_SPI_SLAVE, publishes the latest sample to the SPI1 slave, and schedules samples at a nominal
+1,000 ms interval. Both timings are configurable.
+
+== <color:#245078><font:SansSerif>Component overview</font></color>
+{{
+!includesub firmware-uml-shared.iuml!GRAPH_STYLE
+skinparam ComponentBackgroundColor $pale
+skinparam ComponentBorderColor #7B91A8
+skinparam PackageBorderColor #9AAFC6
+component "Comms firmware\nSPI master" as Comms
+
+package "Avionics firmware (STM32H753)" {
+    component "Avionics main loop\nmain.c" as Main
+    component "Telemetry service\nmain.c" as Telemetry
+    component "Sensor drivers\nTMP117, MS5611, BMI270" as Sensors
+    component "SPI transport\npayload_spi.c" as Transport
+    component "I2C driver\ni2c.c" as Bus
+}
+
+Comms - Transport : SPI telemetry protocol
+Main ..> Telemetry : Publish sample
+Main ..> Sensors : Poll sensors
+Telemetry ..> Transport : Use SPI
+Sensors ..> Bus : Use I2C
+}}
+
+== <color:#245078><font:SansSerif>Modules and runtime objects</font></color>
+{{
+!includesub firmware-uml-shared.iuml!CLASS_STYLE
+class AvionicsMain {
+    -int bus_ready
+    -int thermometer_1_ready
+    -int thermometer_2_ready
+    -ms5611_t barometer
+    -bmi270_t imu
+    +main()
+    -poll_thermometer(address, ready)
+    -poll_barometer(sensor)
+    -poll_imu(sensor)
+}
+class "TMP117 thermometer" as TMP117 {
+    +tmp117_check(address)
+    +tmp117_read(address, temperature)
+}
+class "MS5611 barometer" as MS5611 {
+    +ms5611_init(sensor, address)
+    +ms5611_read(sensor, pressure, centicelsius)
+}
+class "BMI270 IMU" as BMI270 {
+    +bmi270_init(sensor, address)
+    +bmi270_read(sensor, sample)
+}
+class I2C2 {
+    -int initialized
+    +i2c2_init()
+    +i2c2_probe(address)
+    +i2c2_read_reg(address, reg, data, length)
+    +i2c2_write_read(address, tx, tx_length, rx, rx_length)
+}
+class TelemetryService {
+    -uint32_t telemetry[16]
+    -uint8_t spi_response[256]
+    -uint32_t sampled_at
+    -telemetry_response(sequence)
+    -service_spi()
+}
+AvionicsMain ..> TMP117 : Polls
+AvionicsMain ..> MS5611 : Polls
+AvionicsMain ..> BMI270 : Polls
+AvionicsMain ..> I2C2 : Initializes and probes
+AvionicsMain ..> TelemetryService : Publishes sample
+TMP117 ..> I2C2 : Uses I2C
+MS5611 ..> I2C2 : Uses I2C
+BMI270 ..> I2C2 : Uses I2C
+TelemetryService ..> SPI1 : Serves telemetry
+}}
+
+A dashed arrow points from the caller to the module it uses. The main loop polls all three drivers. It passes a 7-bit address
+to the TMP117 driver and keeps a readiness flag for each of the two thermometers. It passes the barometer and IMU state records
+to their respective drivers. The in-memory records table lists the fields of those records.
+
+TelemetryService groups the SPI telemetry functions and state in main.c.
+
+== <color:#245078><font:SansSerif>Sample and publish</font></color>
+{{
+!includesub firmware-uml-shared.iuml!SEQUENCE_STYLE
+participant "Avionics main loop" as Main
+participant "SPI1 slave" as Slave
+participant "Sensor drivers and I2C2" as Sensors
+participant "Comms" as Comms
+Main->Slave: Service existing exchange and check busy
+note over Main,Slave: When sampling is due and the link is idle
+Main->Slave: Clear PENDING and pause SPI
+Main->Sensors: Initialize or probe as needed, then poll sensors
+Sensors-->Main: Sensor statuses and measurements
+Main->Main: Stamp sample counter and uptime
+Main->Slave: Stage sample response and assert PENDING
+Comms->Slave: READ with request sequence
+Slave-->Main: Completed READ
+Main->Slave: Stage sample with matching sequence
+Comms->Slave: NOP
+Slave-->Comms: READ reply and 16 telemetry words
+Comms->Slave: ACK with sample counter
+Slave-->Main: Completed ACK
+Main->Slave: Clear PENDING if the counter still matches
+}}
+
+main() continues servicing SPI while it waits for the next sample. It keeps one published sample and can replace it on the next
+sampling pass. service_spi() validates incoming frames and leaves the cached response available on a NOP.
+
+== <color:#245078><font:SansSerif>Significant functions and state</font></color>
+<#DBE7F4>|= Function or state |= Behavior |
+| i2c2_init(), i2c2_probe() | Initializes the blocking bus and probes the configured addresses after the first successful\ninitialization. Register reads use a repeated START. A bus timeout, bus error, or uninitialized status\nclears the main loop's bus and sensor readiness for reinitialization. |
+| tmp117_check(), tmp117_read() | Checks the device ID on first use or after an error. Checks conversion readiness and returns signed\ntemperature in millicelsius. The two configured addresses default to 0x48 and 0x49. |
+| ms5611_init(), ms5611_read() | Resets the barometer, validates PROM calibration and CRC, then reads the pressure and temperature\nconversions and applies compensation. Reports Pa and centicelsius. The main loop can try the alternate\naddress on initialization NACK. |
+| bmi270_init(), bmi270_read() | Configures the Bosch device through I2C callbacks. Checks whether both acceleration and gyroscope data\nare ready, then returns mg and millidegrees per second on each axis. The main loop can try the alternate\naddress on initialization NACK or an unexpected chip ID. |
+| telemetry[], sampled_at | Holds the most recent pass and its timing. The loop clears the array before polling, records a separate\nstatus for each sensor, then appends the sample counter and uptime. A nonzero sensor status qualifies its\ncorresponding data. |
+
+!includesub firmware-uml-shared.iuml!SPI_LIFECYCLE
+
+!includesub firmware-uml-shared.iuml!SPI_SCHEMA
+
+!includesub firmware-uml-shared.iuml!TELEMETRY_SCHEMA
+
+== <color:#245078><font:SansSerif>In-memory records</font></color>
+<#DBE7F4>|= Record |= Significant fields |= Owner and use |
+| payload_spi_rx_buffer_t | data[256], volatile status, volatile completion sequence | One driver-owned receive record per SPI endpoint. The data array is\n32-byte aligned. |
+| ms5611_t | 7-bit address, last_command, six 16-bit calibration values, initialized,\nstatus | One instance in the Avionics main loop. |
+| bmi270_t, bmi270_sample_t | address, initialized, i2c_status, and device (Bosch handle). The sample\ncontains signed accel_mg[3] and gyro_mdps[3]. | The main loop holds the device state. bmi270_read() fills a per-read\nsample. |
+
+@endcreole

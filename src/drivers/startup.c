@@ -68,7 +68,12 @@ void SystemInit(void) {
 }
 
 #elif defined(CUBESAT_STM32H7)
-void SystemInit(void) {}
+void SystemInit(void) {
+#if defined(CUBESAT_NUCLEO_H753ZI)
+    /* RM0433 DBGMCU_CR.DBGSLEEP_D1 keeps SWD accessible during WFE. */
+    MMIO32(0x5C001004U) |= 1U;
+#endif
+}
 #endif
 
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
